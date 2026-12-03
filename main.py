@@ -125,6 +125,7 @@ MCP_TOOLS = [
     {"name": "generate_video", "description": "Animate 1 or 2 frames into a 5s or 10s Kling or Pika video", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "start_image_url": {"type": "string"}, "end_image_url": {"type": "string"}, "duration": {"type": "integer", "enum":, "default": 5}, "resolution": {"type": "string", "enum": ["720p", "1080p"], "default": "720p"}, "audio": {"type": "string", "enum": ["on", "off"], "default": "off"}, "model": {"type": "string", "enum": ["kling", "pika"], "default": "kling"}}, "required": ["prompt", "start_image_url"]}},
 ]
 
+
 @app.post("/mcp")
 async def mcp_endpoint(request: Request):
     body = await request.json()
