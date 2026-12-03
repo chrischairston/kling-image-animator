@@ -5,9 +5,10 @@ from typing import List, Optional, Any
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
+from fastapi_mcp import FastApiMCP
 from pydantic import BaseModel
 
-app = FastAPI()
+app = FastAPI(title="Kling Image Animator")
 
 PIKA_BASE = "https://pika.art"
 PIKA_API_KEY = os.environ.get("PIKA_API_KEY")
@@ -31,7 +32,7 @@ class GenerateRequest(BaseModel):
 
 @app.get("/")
 async def health():
-    return {"status": "ok", "service": "kling-image-animator-v2"}
+    return {"status": "ok", "service": "kling-image-animator-mcp"}
 
 
 async def get_openai_file(file_ref):
@@ -213,7 +214,7 @@ async def download_video(url: str):
     )
 
 
-@app.post("/generate-image")
+@app.post("/generate-image", operation_id="generate_image", summary="Generate a start or end frame image using Seedream 4.5")
 async def generate_image(request: ImageRequest):
     if not request.prompt.strip():
         raise HTTPException(status_code=400, detail="An image prompt is required.")
@@ -226,7 +227,7 @@ async def generate_image(request: ImageRequest):
     return {"status": "completed", "image_url": image_url}
 
 
-@app.post("/generate")
+@app.post("/generate", operation_id="generate_video", summary="Animate 1 or 2 frames into a 5s or 10s Kling or Pika video")
 async def generate(request: GenerateRequest):
     if not request.prompt.strip():
         raise HTTPException(status_code=400, detail="A motion prompt is required.")
@@ -266,5 +267,3 @@ async def generate(request: GenerateRequest):
     return {
         "status": "completed",
         "video_url": video_url,
-        "download_url": f"https://onrender.com{video_url}",
-    }
