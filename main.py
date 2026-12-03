@@ -6,7 +6,7 @@ from fastapi.responses import StreamingResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 app = FastAPI(title="Kling Image Animator")
-PIKA_BASE = "https://pika.art"
+PIKA_BASE = "https://api.dev.pika.art"
 PIKA_API_KEY = os.environ.get("PIKA_API_KEY")
 
 class ImageRequest(BaseModel):
