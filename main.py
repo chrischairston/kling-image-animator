@@ -6,11 +6,13 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+
 
 PIKA_BASE = "https://api.dev.pika.art"
 PIKA_API_KEY = os.environ.get("PIKA_API_KEY")
 
-mcp = FastMCP("Kling Image Animator", stateless_http=True)
+mcp = FastMCP("Kling Image Animator", stateless_http=True, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
 
 async def wait_and_get_url(request_id: str) -> str:
     headers = {"X-API-Key": PIKA_API_KEY}
