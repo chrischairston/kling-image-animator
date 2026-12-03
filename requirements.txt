@@ -3,3 +3,4 @@ uvicorn[standard]
 httpx
 python-multipart
 certifi>=2026.10.19
+fastapi-mcp
