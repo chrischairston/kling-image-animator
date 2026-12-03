@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-PIKA_BASE = "https://pika.art"
+PIKA_BASE = "api.dev.pika.art"
 PIKA_API_KEY = os.environ.get("PIKA_API_KEY")
 
 mcp = FastMCP(
@@ -40,19 +40,19 @@ async def generate_image(prompt: str, aspect_ratio: str = "16:9") -> str:
     candidates = [
         ("bytedance/seedream-4.5/text-to-image", {"prompt": prompt.strip(), "aspect_ratio": aspect_ratio}),
         ("bytedance/seedream-5.0-lite/text-to-image", {"prompt": prompt.strip(), "aspect_ratio": aspect_ratio}),
-        ("fal-ai/flux/dev", {"prompt": prompt.strip()}),
     ]
     errors = []
     async with httpx.AsyncClient(timeout=60) as client:
         for path, payload in candidates:
-            r = await client.post(f"{PIKA_BASE}/v1/media/{path}", headers=headers, json=payload)
+            r = await client.post(f"https://pika.art{path}", headers=headers, json=payload)
             if r.status_code == 200 and "application/json" in r.headers.get("content-type", ""):
                 data = r.json()
                 if data.get("id"):
                     url = await wait_and_get_url(data["id"])
                     return json.dumps({"status": "completed", "image_url": url})
-            errors.append(f"{path} -> {r.status_code}: {r.text[:150]}")
+            errors.append(f"{path} -> {r.status_code} (loc={r.headers.get('location')}): {r.text[:120]}")
     raise RuntimeError(" | ".join(errors))
+
 
 
 @mcp.tool()
