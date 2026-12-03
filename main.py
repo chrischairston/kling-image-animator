@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-PIKA_BASE = "api.dev.pika.art"
+PIKA_BASE = "https://api.dev.pika.art"
 PIKA_API_KEY = os.environ.get("PIKA_API_KEY")
 
 mcp = FastMCP(
