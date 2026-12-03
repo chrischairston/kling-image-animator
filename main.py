@@ -1,12 +1,13 @@
 import os, json, asyncio
 from typing import Optional
+from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from mcp.server.fastmcp import FastMCP
 
-PIKA_BASE = "https://pika.art"
+PIKA_BASE = "https://api.dev.pika.art"
 PIKA_API_KEY = os.environ.get("PIKA_API_KEY")
 
 mcp = FastMCP("Kling Image Animator", stateless_http=True)
@@ -57,7 +58,12 @@ async def generate_video(prompt: str, start_image_url: str, end_image_url: Optio
         video_url = await wait_and_get_url(r.json()["id"])
     return json.dumps({"status": "completed", "video_url": video_url, "download_url": f"https://onrender.com{video_url}"})
 
-app = FastAPI(title="Kling Image Animator")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with mcp.session_manager.run():
+        yield
+
+app = FastAPI(title="Kling Image Animator", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 @app.get("/")
