@@ -1,9 +1,8 @@
-import os, asyncio
+import os, json, asyncio
 from typing import List, Optional, Any
 import httpx
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
-from fastapi_mcp import FastApiMCP
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel
 
 app = FastAPI(title="Kling Image Animator")
@@ -81,7 +80,7 @@ async def download_video(url: str):
                     yield chunk
     return StreamingResponse(stream(), media_type="video/mp4", headers={"Content-Disposition": "attachment; filename=video.mp4"})
 
-@app.post("/generate-image", operation_id="generate_image", summary="Generate start or end frame image")
+@app.post("/generate-image")
 async def generate_image(req: ImageRequest):
     headers = {"X-API-Key": PIKA_API_KEY, "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=60) as client:
@@ -91,7 +90,7 @@ async def generate_image(req: ImageRequest):
     url = await wait_and_get_url(r.json()["id"])
     return {"status": "completed", "image_url": url}
 
-@app.post("/generate", operation_id="generate_video", summary="Animate 1 or 2 frames into 5s or 10s video")
+@app.post("/generate")
 async def generate(req: GenerateRequest):
     start_url, end_url = req.start_image_url, req.end_image_url
     refs = req.openaiFileIdRefs or []
@@ -121,5 +120,24 @@ async def generate(req: GenerateRequest):
     video_url = await wait_and_get_url(r.json()["id"])
     return {"status": "completed", "video_url": video_url, "download_url": f"https://onrender.com{video_url}"}
 
-mcp = FastApiMCP(app, include_operations=["generate_image", "generate_video"])
-mcp.mount()
+MCP_TOOLS = [
+    {"name": "generate_image", "description": "Generate a start or end frame image using Seedream 4.5", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "aspect_ratio": {"type": "string", "default": "16:9"}}, "required": ["prompt"]}},
+    {"name": "generate_video", "description": "Animate 1 or 2 frames into a 5s or 10s Kling or Pika video", "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "start_image_url": {"type": "string"}, "end_image_url": {"type": "string"}, "duration": {"type": "integer", "enum":, "default": 5}, "resolution": {"type": "string", "enum": ["720p", "1080p"], "default": "720p"}, "audio": {"type": "string", "enum": ["on", "off"], "default": "off"}, "model": {"type": "string", "enum": ["kling", "pika"], "default": "kling"}}, "required": ["prompt", "start_image_url"]}},
+]
+
+@app.post("/mcp")
+async def mcp_endpoint(request: Request):
+    body = await request.json()
+    method, req_id = body.get("method"), body.get("id")
+    if method == "initialize":
+        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "kling-image-animator", "version": "2.0"}}})
+    if method == "notifications/initialized":
+        return JSONResponse({"jsonrpc": "2.0", "result": {}})
+    if method == "tools/list":
+        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}})
+    if method == "tools/call":
+        params = body.get("params", {})
+        name, args = params.get("name"), params.get("arguments", {})
+        res = await (generate_image(ImageRequest(**args)) if name == "generate_image" else generate(GenerateRequest(**args)))
+        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(res)}]}})
+    return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {}})
