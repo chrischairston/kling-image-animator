@@ -1,4 +1,4 @@
 fastapi
 uvicorn
 httpx
-mcp
+mcp<2
