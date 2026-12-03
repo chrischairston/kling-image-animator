@@ -2,7 +2,7 @@ import os, json, asyncio
 from typing import List, Optional, Any
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.responses import StreamingResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 app = FastAPI(title="Kling Image Animator")
