@@ -1,6 +1,4 @@
 fastapi
-uvicorn[standard]
+uvicorn
 httpx
-python-multipart
-certifi>=2026.10.19
-fastapi-mcp
+mcp
