@@ -71,14 +71,33 @@ async def wait_and_get_url(request_id: str):
             await asyncio.sleep(3)
     raise HTTPException(status_code=504, detail="Timed out.")
 
-@app.get("/download")
-async def download_video(url: str):
-    async def stream():
-        async with httpx.AsyncClient(timeout=120) as client:
-            async with client.stream("GET", url) as r:
-                async for chunk in r.aiter_bytes():
-                    yield chunk
-    return StreamingResponse(stream(), media_type="video/mp4", headers={"Content-Disposition": "attachment; filename=video.mp4"})
+@app.get("/mcp")
+async def mcp_sse():
+    async def event_stream():
+        yield ": connected\n\n"
+        await asyncio.sleep(30)
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+@app.delete("/mcp")
+async def mcp_delete():
+    return Response(status_code=200)
+
+@app.post("/mcp")
+async def mcp_endpoint(request: Request):
+    body = await request.json()
+    method, req_id = body.get("method"), body.get("id")
+    if method == "initialize":
+        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "kling-image-animator", "version": "2.0"}}})
+    if req_id is None or (method and method.startswith("notifications/")):
+        return Response(status_code=202)
+    if method == "tools/list":
+        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}})
+    if method == "tools/call":
+        params = body.get("params", {})
+        name, args = params.get("name"), params.get("arguments", {})
+        res = await (generate_image(ImageRequest(**args)) if name == "generate_image" else generate(GenerateRequest(**args)))
+        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(res)}]}})
+    return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {}})
 
 @app.post("/generate-image")
 async def generate_image(req: ImageRequest):
