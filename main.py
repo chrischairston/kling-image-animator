@@ -146,24 +146,34 @@ MCP_TOOLS = [
 
 
 @app.get("/mcp")
+async def mcp_sse():
+    async def event_stream():
+        yield ": connected\n\n"
+        await asyncio.sleep(30)
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
 @app.delete("/mcp")
-async def mcp_stream():
-    return JSONResponse({"status": "ok"})
+async def mcp_delete():
+    return Response(status_code=200)
 
 @app.post("/mcp")
 async def mcp_endpoint(request: Request):
     body = await request.json()
     method, req_id = body.get("method"), body.get("id")
     if method == "initialize":
-        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "kling-image-animator", "version": "2.0"}}})
-    if method == "notifications/initialized":
-        return JSONResponse({"jsonrpc": "2.0", "result": {}})
-    if method == "tools/list":
-        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}})
-    if method == "tools/call":
+        client_ver = body.get("params", {}).get("protocolVersion", "2024-11-05")
+        res = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": client_ver, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "kling-image-animator", "version": "2.0"}}}
+    elif req_id is None or (method and method.startswith("notifications/")):
+        return Response(status_code=202)
+    elif method == "tools/list":
+        res = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+    elif method == "tools/call":
         params = body.get("params", {})
         name, args = params.get("name"), params.get("arguments", {})
-        res = await (generate_image(ImageRequest(**args)) if name == "generate_image" else generate(GenerateRequest(**args)))
-        return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(res)}]}})
-    return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {}})
-
+        out = await (generate_image(ImageRequest(**args)) if name == "generate_image" else generate(GenerateRequest(**args)))
+        res = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(out)}]}}
+    else:
+        res = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if "text/event-stream" in request.headers.get("accept", ""):
+        return StreamingResponse(iter([f"event: message\ndata: {json.dumps(res)}\n\n"]), media_type="text/event-stream")
+    return JSONResponse(res)
