@@ -32,11 +32,14 @@ async def wait_and_get_url(request_id: str) -> str:
 
 @mcp.tool()
 async def generate_image(prompt: str, aspect_ratio: str = "16:9") -> str:
-    """Generate a start or end frame image using Seedream 4.5 and return its URL."""
+    """Generate a start or end frame image using Seedream and return its URL."""
     headers = {"X-API-Key": PIKA_API_KEY, "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=60) as client:
-        r = await client.post(f"{PIKA_BASE}/v1/media/bytedance/seedream-4.5/text-to-image", headers=headers, json={"prompt": prompt.strip(), "aspect_ratio": aspect_ratio})
-        r.raise_for_status()
+        r = await client.post(f"{PIKA_BASE}/v1/media/bytedance/seedream-5.0-pro/text-to-image", headers=headers, json={"prompt": prompt.strip(), "aspect_ratio": aspect_ratio})
+        if r.status_code != 200:
+            r = await client.post(f"{PIKA_BASE}/v1/media/bytedance/seedream-4.5/text-to-image", headers=headers, json={"prompt": prompt.strip()})
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text}")
         url = await wait_and_get_url(r.json()["id"])
     return json.dumps({"status": "completed", "image_url": url})
 
