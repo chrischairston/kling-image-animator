@@ -60,18 +60,23 @@ async def generate_video(prompt: str, start_image_url: str, end_image_url: Optio
     """Animate 1 or 2 frame URLs into a 5s or 10s Kling or Pika video."""
     dur = 10 if duration == 10 else 5
     res = "1080p" if resolution == "1080p" else "720p"
-    if model.lower() == "pika":
-        ep = f"{PIKA_BASE}/v1/media/pika/pikaframes/image-to-video"
-        body = {"image_urls": [start_image_url, end_image_url] if end_image_url else [start_image_url], "prompt": prompt.strip(), "duration": dur, "resolution": res}
-    else:
-        ep = f"{PIKA_BASE}/v1/media/kling/kling-3.0/image-to-video"
-        body = {"image_url": start_image_url, "prompt": prompt.strip(), "duration": dur, "resolution": res, "audio": "on" if audio == "on" else "off"}
-        if end_image_url:
-            body["tail_image_url"] = end_image_url
     headers = {"X-API-Key": PIKA_API_KEY, "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=60) as client:
-        r = await client.post(ep, headers=headers, json=body)
-        r.raise_for_status()
+        if model.lower() == "pika":
+            ep = f"{PIKA_BASE}/v1/media/pika/pikaframes/image-to-video"
+            body = {"image_urls": [start_image_url, end_image_url] if end_image_url else [start_image_url], "prompt": prompt.strip(), "duration": dur, "resolution": res}
+            r = await client.post(ep, headers=headers, json=body)
+        else:
+            ep = f"{PIKA_BASE}/v1/media/kling/kling-3.0/image-to-video"
+            body = {"image_url": start_image_url, "prompt": prompt.strip(), "duration": dur, "resolution": res, "audio": "on" if audio == "on" else "off"}
+            if end_image_url:
+                body["tail_image_url"] = end_image_url
+            r = await client.post(ep, headers=headers, json=body)
+            if r.status_code == 422 and end_image_url:
+                body.pop("tail_image_url", None)
+                r = await client.post(ep, headers=headers, json=body)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text}")
         video_url = await wait_and_get_url(r.json()["id"])
     return json.dumps({"status": "completed", "video_url": video_url, "download_url": f"https://onrender.com{video_url}"})
 
