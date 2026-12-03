@@ -267,3 +267,8 @@ async def generate(request: GenerateRequest):
     return {
         "status": "completed",
         "video_url": video_url,
+    return {"status": "completed", "video_url": video_url, "download_url": f"https://onrender.com{video_url}"}
+
+
+mcp = FastApiMCP(app, include_operations=["generate_image", "generate_video"])
+mcp.mount()
