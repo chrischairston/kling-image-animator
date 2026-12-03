@@ -126,6 +126,11 @@ MCP_TOOLS = [
 ]
 
 
+@app.get("/mcp")
+@app.delete("/mcp")
+async def mcp_stream():
+    return JSONResponse({"status": "ok"})
+
 @app.post("/mcp")
 async def mcp_endpoint(request: Request):
     body = await request.json()
@@ -142,3 +147,4 @@ async def mcp_endpoint(request: Request):
         res = await (generate_image(ImageRequest(**args)) if name == "generate_image" else generate(GenerateRequest(**args)))
         return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(res)}]}})
     return JSONResponse({"jsonrpc": "2.0", "id": req_id, "result": {}})
+
