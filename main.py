@@ -1,10 +1,10 @@
 import os
 import asyncio
+from typing import List, Optional, Union, Any
 
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
-from urllib.parse import quote
 from pydantic import BaseModel
 
 app = FastAPI()
@@ -13,16 +13,27 @@ PIKA_BASE = "https://api.dev.pika.art"
 PIKA_API_KEY = os.environ.get("PIKA_API_KEY")
 
 
-class GenerateRequest(BaseModel):
-    openaiFileIdRefs: list
+class ImageRequest(BaseModel):
     prompt: str
+    aspect_ratio: str = "16:9"
+
+
+class GenerateRequest(BaseModel):
+    prompt: str
+    openaiFileIdRefs: Optional[List[Any]] = []
+    start_image_url: Optional[str] = None
+    end_image_url: Optional[str] = None
+    duration: int = 5
+    resolution: str = "720p"
+    audio: str = "off"
+    model: str = "kling"
 
 
 @app.get("/")
 async def health():
     return {
         "status": "ok",
-        "service": "kling-image-animator"
+        "service": "kling-image-animator-v2"
     }
 
 
@@ -37,12 +48,11 @@ async def get_openai_file(file_ref):
             )
     elif isinstance(file_ref, dict):
         url = (
-    file_ref.get("download_link")
-    or file_ref.get("download_url")
-    or file_ref.get("url")
-    or file_ref.get("file_url")
-)
-
+            file_ref.get("download_link")
+            or file_ref.get("download_url")
+            or file_ref.get("url")
+            or file_ref.get("file_url")
+        )
         if not url:
             raise HTTPException(
                 status_code=400,
@@ -98,11 +108,7 @@ async def upload_to_pika(image_bytes, content_type):
         if response.status_code != 200:
             raise HTTPException(
                 status_code=502,
-                detail=(
-                    f"Pika upload initialization failed: "
-                    f"HTTP {response.status_code}: "
-                    f"{response.text[:300]}"
-                ),
+                detail=f"Pika upload initialization failed: HTTP {response.status_code}: {response.text[:300]}",
             )
 
         upload_info = response.json()
@@ -115,9 +121,7 @@ async def upload_to_pika(image_bytes, content_type):
                 detail="Pika did not return the expected upload URLs."
             )
 
-        # Use the headers returned by Pika when provided.
         put_headers = upload_info.get("headers")
-
         if not isinstance(put_headers, dict) or not put_headers:
             put_headers = {"Content-Type": content_type}
 
@@ -130,60 +134,94 @@ async def upload_to_pika(image_bytes, content_type):
         if put_response.status_code not in (200, 201):
             raise HTTPException(
                 status_code=502,
-                detail=(
-                    f"Pika image upload failed: "
-                    f"HTTP {put_response.status_code}: "
-                    f"{put_response.text[:300]}"
-                ),
+                detail=f"Pika image upload failed: HTTP {put_response.status_code}: {put_response.text[:300]}",
             )
 
     return permanent_url
 
-async def start_kling(image_url, prompt):
+
+async def start_image_gen(prompt: str, aspect_ratio: str = "16:9"):
+    headers = {
+        "X-API-Key": PIKA_API_KEY,
+        "Content-Type": "application/json",
+    }
+    body = {
+        "prompt": prompt,
+        "aspect_ratio": aspect_ratio,
+    }
+    async with httpx.AsyncClient(timeout=60) as client:
+        response = await client.post(
+            f"{PIKA_BASE}/v1/media/bytedance/seedream-4.5/text-to-image",
+            headers=headers,
+            json=body,
+        )
+    if response.status_code != 200:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Image generation failed to start: {response.text}"
+        )
+    request_id = response.json().get("id")
+    if not request_id:
+        raise HTTPException(status_code=502, detail="Pika did not return a job ID.")
+    return request_id
+
+
+async def start_video_gen(
+    start_url: str,
+    prompt: str,
+    end_url: Optional[str] = None,
+    duration: int = 5,
+    resolution: str = "720p",
+    audio: str = "off",
+    model: str = "kling",
+):
     headers = {
         "X-API-Key": PIKA_API_KEY,
         "Content-Type": "application/json",
     }
 
-    body = {
-        "image_url": image_url,
-        "prompt": prompt,
-        "duration": 5,
-        "resolution": "720p",
-        "audio": "off",
-    }
+    safe_duration = 10 if duration == 10 else 5
+    safe_res = "1080p" if resolution == "1080p" else "720p"
+
+    if model.lower() == "pika":
+        endpoint = f"{PIKA_BASE}/v1/media/pika/pikaframes/image-to-video"
+        urls = [start_url, end_url] if end_url else [start_url]
+        body = {
+            "image_urls": urls,
+            "prompt": prompt,
+            "duration": safe_duration,
+            "resolution": safe_res,
+        }
+    else:
+        endpoint = f"{PIKA_BASE}/v1/media/kling/kling-3.0/image-to-video"
+        body = {
+            "image_url": start_url,
+            "prompt": prompt,
+            "duration": safe_duration,
+            "resolution": safe_res,
+            "audio": "on" if audio == "on" else "off",
+        }
+        if end_url:
+            body["tail_image_url"] = end_url
 
     async with httpx.AsyncClient(timeout=60) as client:
-        response = await client.post(
-            f"{PIKA_BASE}/v1/media/kling/kling-3.0/image-to-video",
-            headers=headers,
-            json=body,
-        )
+        response = await client.post(endpoint, headers=headers, json=body)
 
     if response.status_code != 200:
         raise HTTPException(
             status_code=502,
-            detail=f"Kling generation failed to start: {response.text}"
+            detail=f"Video generation failed to start: {response.text}"
         )
 
-    result = response.json()
-    request_id = result.get("id")
-
+    request_id = response.json().get("id")
     if not request_id:
-        raise HTTPException(
-            status_code=502,
-            detail="Pika did not return a job ID."
-        )
-
+        raise HTTPException(status_code=502, detail="Pika did not return a job ID.")
     return request_id
 
 
-async def wait_for_job(request_id):
-    headers = {
-        "X-API-Key": PIKA_API_KEY,
-    }
-
-    max_attempts = 120
+async def wait_for_job(request_id: str):
+    headers = {"X-API-Key": PIKA_API_KEY}
+    max_attempts = 150
 
     async with httpx.AsyncClient(timeout=60) as client:
         for _ in range(max_attempts):
@@ -191,7 +229,6 @@ async def wait_for_job(request_id):
                 f"{PIKA_BASE}/v1/media/jobs/{request_id}",
                 headers=headers,
             )
-
             if response.status_code != 200:
                 raise HTTPException(
                     status_code=502,
@@ -203,10 +240,8 @@ async def wait_for_job(request_id):
 
             if status == "completed":
                 return
-
             if status == "failed":
                 error = job.get("error") or "Unknown Pika generation error."
-
                 raise HTTPException(
                     status_code=502,
                     detail=f"Pika generation failed: {error}"
@@ -214,41 +249,29 @@ async def wait_for_job(request_id):
 
             await asyncio.sleep(3)
 
-    raise HTTPException(
-        status_code=504,
-        detail="Pika generation timed out."
-    )
+    raise HTTPException(status_code=504, detail="Pika generation timed out.")
 
 
-async def get_video_url(request_id):
-    headers = {
-        "X-API-Key": PIKA_API_KEY,
-    }
-
+async def get_media_url(request_id: str):
+    headers = {"X-API-Key": PIKA_API_KEY}
     async with httpx.AsyncClient(timeout=60) as client:
         response = await client.get(
             f"{PIKA_BASE}/v1/media/jobs/{request_id}/content",
             headers=headers,
         )
-
     if response.status_code != 200:
         raise HTTPException(
             status_code=502,
-            detail=f"Could not retrieve generated video: {response.text}"
+            detail=f"Could not retrieve generated content: {response.text}"
         )
-
     result = response.json()
-    video_url = result.get("url")
+    media_url = result.get("url")
+    if not media_url:
+        raise HTTPException(status_code=502, detail="Pika did not return a media URL.")
+    return media_url
 
-    if not video_url:
-        raise HTTPException(
-            status_code=502,
-            detail="Pika did not return a video URL."
-        )
 
-    return video_url
-
-async def stream_video(url):
+async def stream_video(url: str):
     async with httpx.AsyncClient(timeout=120) as client:
         async with client.stream("GET", url) as response:
             if response.status_code != 200:
@@ -256,7 +279,6 @@ async def stream_video(url):
                     status_code=502,
                     detail="Could not download the generated video."
                 )
-
             async for chunk in response.aiter_bytes():
                 yield chunk
 
@@ -270,47 +292,37 @@ async def download_video(url: str):
             "Content-Disposition": "attachment; filename=generated-video.mp4"
         }
     )
-@app.post("/generate")
-async def generate(request: GenerateRequest):
 
-    if len(request.openaiFileIdRefs) != 1:
-        raise HTTPException(
-            status_code=400,
-            detail="Exactly one source image is required."
-        )
 
+@app.post("/generate-image")
+async def generate_image(request: ImageRequest):
     if not request.prompt.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="A motion prompt is required."
-        )
-
+        raise HTTPException(status_code=400, detail="An image prompt is required.")
     if not PIKA_API_KEY:
-        raise HTTPException(
-            status_code=500,
-            detail="PIKA_API_KEY is not configured on the server."
-        )
+        raise HTTPException(status_code=500, detail="PIKA_API_KEY is not configured on the server.")
 
-    image_bytes, content_type = await get_openai_file(
-        request.openaiFileIdRefs[0]
-    )
-
-    pika_image_url = await upload_to_pika(
-        image_bytes,
-        content_type
-    )
-
-    request_id = await start_kling(
-        pika_image_url,
-        request.prompt.strip()
-    )
-
+    request_id = await start_image_gen(request.prompt.strip(), request.aspect_ratio)
     await wait_for_job(request_id)
-
-    video_url = await get_video_url(request_id)
+    image_url = await get_media_url(request_id)
 
     return {
-    "status": "completed",
-    "video_url": video_url,
-    "download_url": f"https://kling-image-animator.onrender.com/download?url={quote(video_url, safe='')}",
-}
+        "status": "completed",
+        "image_url": image_url
+    }
+
+
+@app.post("/generate")
+async def generate(request: GenerateRequest):
+    if not request.prompt.strip():
+        raise HTTPException(status_code=400, detail="A motion prompt is required.")
+    if not PIKA_API_KEY:
+        raise HTTPException(status_code=500, detail="PIKA_API_KEY is not configured on the server.")
+
+    start_url = request.start_image_url
+    end_url = request.end_image_url
+
+    refs = request.openaiFileIdRefs or []
+    if len(refs) > 2:
+        raise HTTPException(status_code=400, detail="Provide at most 2 images (start frame and optional end frame).")
+
+    if len(refs) >= 1 and not start_url:
