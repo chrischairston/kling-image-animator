@@ -44,7 +44,7 @@ async def generate_image(prompt: str, aspect_ratio: str = "16:9") -> str:
     errors = []
     async with httpx.AsyncClient(timeout=60) as client:
         for path, payload in candidates:
-            r = await client.post(f"https://pika.art{path}", headers=headers, json=payload)
+            r = await client.post(f"{PIKA_BASE}/v1/media/{path}", headers=headers, json=payload)
             if r.status_code == 200 and "application/json" in r.headers.get("content-type", ""):
                 data = r.json()
                 if data.get("id"):
