@@ -251,5 +251,511 @@ async def download_video(url: str):
                 async for chunk in r.aiter_bytes():
                     yield chunk
     return StreamingResponse(stream(), media_type="video/mp4", headers={"Content-Disposition": "attachment; filename=video.mp4"})
+# ============================================================
+# CJ WEST PRODUCTIONS — CHARACTER REFERENCE INTEGRATION
+# Insert immediately BEFORE:
+# app.mount("/", mcp.streamable_http_app())
+# ============================================================
 
+from typing import TypedDict, NotRequired
+from urllib.parse import urlparse
+
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+REFERENCE_MODEL = os.environ.get(
+    "PIKA_REFERENCE_MODEL",
+    "bytedance/seedream-5.0-flash/image-to-image"
+)
+
+
+class OpenAIFile(TypedDict):
+    download_url: str
+    file_id: str
+    mime_type: NotRequired[str]
+    file_name: NotRequired[str]
+
+
+def validate_https_url(url: str):
+    parsed = urlparse(url)
+
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("A valid HTTPS image URL is required.")
+
+    if parsed.username or parsed.password:
+        raise ValueError("Embedded credentials are not allowed.")
+
+
+def detect_image_type(content: bytes) -> str:
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+
+    if (
+        content.startswith(b"RIFF")
+        and content[8:12] == b"WEBP"
+    ):
+        return "image/webp"
+
+    raise ValueError(
+        "Unsupported image. Use PNG, JPEG or WebP."
+    )
+
+
+async def upload_reference_bytes(
+    content: bytes
+) -> str:
+
+    if not content:
+        raise ValueError("Image is empty.")
+
+    if len(content) > MAX_IMAGE_BYTES:
+        raise ValueError("Image exceeds 20 MB.")
+
+    content_type = detect_image_type(content)
+
+    headers = {
+        "X-API-Key": PIKA_API_KEY,
+        "Content-Type": "application/json",
+    }
+
+    async with httpx.AsyncClient(
+        timeout=90,
+        follow_redirects=False
+    ) as client:
+
+        response = await client.post(
+            f"{PIKA_BASE}/v1/media/uploads",
+            headers=headers,
+            json={
+                "content_type": content_type,
+                "size_bytes": len(content),
+            },
+        )
+
+        response.raise_for_status()
+        data = response.json()
+
+        upload_url = data["upload_url"]
+
+        image_url = (
+            data.get("url")
+            or data.get("file_url")
+            or data.get("image_url")
+        )
+
+        if not image_url:
+            raise RuntimeError(
+                "Pika did not return an image URL."
+            )
+
+        upload_headers = (
+            data.get("headers")
+            or data.get("upload_headers")
+            or {}
+        )
+
+        upload_headers.setdefault(
+            "Content-Type",
+            content_type
+        )
+
+        result = await client.put(
+            upload_url,
+            content=content,
+            headers=upload_headers,
+        )
+
+        result.raise_for_status()
+
+        return image_url
+
+
+async def fetch_chatgpt_image(
+    reference_image: OpenAIFile
+) -> bytes:
+
+    url = reference_image["download_url"]
+    validate_https_url(url)
+
+    # Restrict downloads to trusted file-hosting domains.
+    # Configure additional exact hosts in Render if needed.
+    allowed_hosts = {
+        "files.oaiusercontent.com",
+        "cdn.openai.com",
+    }
+
+    allowed_hosts.update(
+        host.strip().lower()
+        for host in os.environ.get(
+            "OPENAI_FILE_HOSTS", ""
+        ).split(",")
+        if host.strip()
+    )
+
+    if urlparse(url).hostname.lower() not in allowed_hosts:
+        raise ValueError(
+            "File download host is not authorized."
+        )
+
+    content = bytearray()
+
+    async with httpx.AsyncClient(
+        timeout=90,
+        follow_redirects=False
+    ) as client:
+
+        async with client.stream("GET", url) as response:
+
+            response.raise_for_status()
+
+            async for chunk in response.aiter_bytes():
+
+                content.extend(chunk)
+
+                if len(content) > MAX_IMAGE_BYTES:
+                    raise ValueError(
+                        "Reference image exceeds 20 MB."
+                    )
+
+    result = bytes(content)
+    detect_image_type(result)
+
+    return result
+
+
+@mcp.tool(
+    meta={
+        "openai/fileParams": ["reference_image"]
+    }
+)
+async def import_character_reference(
+    character_name: str,
+    reference_image: OpenAIFile,
+) -> str:
+    """
+    Import the actual character reference image uploaded
+    or selected by the user inside ChatGPT.
+
+    Transfer the image to Pika and return its usable URL.
+
+    This operation does not generate an image or video.
+    Never invent a download URL.
+    """
+
+    content = await fetch_chatgpt_image(
+        reference_image
+    )
+
+    image_url = await upload_reference_bytes(
+        content
+    )
+
+    return json.dumps({
+        "status": "completed",
+        "character_name": character_name,
+        "reference_image_url": image_url,
+        "file_id": reference_image["file_id"],
+        "bytes_transferred": len(content),
+    })
+
+
+@mcp.tool()
+async def generate_keyframe(
+    prompt: str,
+    reference_image_urls: list[str],
+    aspect_ratio: str = "9:16",
+    frame_type: str = "start",
+    previous_frame_url: Optional[str] = None,
+    confirmed: bool = False,
+) -> str:
+    """
+    Generate a cinematic keyframe using actual character
+    reference images.
+
+    For an end frame, include the original character
+    references and the approved start frame.
+
+    This is a paid generation operation.
+    Require explicit user approval before confirmed=True.
+
+    Never substitute text-only image generation.
+    """
+
+    if not confirmed:
+        return json.dumps({
+            "status": "awaiting_approval",
+            "message": (
+                "Explicit keyframe generation approval "
+                "is required."
+            ),
+        })
+
+    if not reference_image_urls:
+        raise ValueError(
+            "At least one character reference is required."
+        )
+
+    if frame_type not in ("start", "end"):
+        raise ValueError(
+            "Frame type must be start or end."
+        )
+
+    if aspect_ratio not in (
+        "9:16", "16:9", "1:1", "4:3",
+        "3:4", "3:2", "2:3", "21:9"
+    ):
+        raise ValueError("Unsupported aspect ratio.")
+
+    image_urls = list(reference_image_urls)
+
+    if frame_type == "end":
+
+        if not previous_frame_url:
+            raise ValueError(
+                "An approved start frame is required "
+                "for end-frame generation."
+            )
+
+        image_urls.insert(0, previous_frame_url)
+
+    image_urls = list(dict.fromkeys(image_urls))
+
+    if len(image_urls) > 10:
+        raise ValueError(
+            "A maximum of 10 references is supported."
+        )
+
+    for url in image_urls:
+        validate_https_url(url)
+
+    identity_instruction = (
+        "Create one cinematic photographic frame, "
+        "not a character sheet or collage. "
+        "Preserve the established character's facial "
+        "identity, skin tone, hair, age, physique, "
+        "costume, and distinguishing features. "
+        "Use the supplied images as visual references."
+    )
+
+    if frame_type == "end":
+        identity_instruction += (
+            " The first reference is the approved "
+            "start frame. Maintain scene continuity, "
+            "lighting, wardrobe, environment, and "
+            "character identity while implementing "
+            "the requested change in action."
+        )
+
+    payload = {
+        "prompt": (
+            identity_instruction
+            + "\n\n"
+            + prompt.strip()
+        ),
+        "image_urls": image_urls,
+        "aspect_ratio": aspect_ratio,
+        "num_images": 1,
+    }
+
+    headers = {
+        "X-API-Key": PIKA_API_KEY,
+        "Content-Type": "application/json",
+    }
+
+    async with httpx.AsyncClient(
+        timeout=60,
+        follow_redirects=False
+    ) as client:
+
+        response = await client.post(
+            f"{PIKA_BASE}/v1/media/{REFERENCE_MODEL}",
+            headers=headers,
+            json=payload,
+        )
+
+        response.raise_for_status()
+
+        data = response.json()
+        request_id = data.get("id")
+
+        if not request_id:
+            raise RuntimeError(
+                "Pika did not return a job ID."
+            )
+
+    return json.dumps({
+        "status": "submitted",
+        "request_id": request_id,
+        "frame_type": frame_type,
+        "aspect_ratio": aspect_ratio,
+        "model": REFERENCE_MODEL,
+    })
+
+
+@mcp.tool()
+async def check_generation_status(
+    request_id: str
+) -> str:
+    """
+    Check a previously submitted generation job.
+    Return the finished media URL when available.
+    Does not initiate another paid generation.
+    """
+
+    headers = {"X-API-Key": PIKA_API_KEY}
+
+    async with httpx.AsyncClient(
+        timeout=60,
+        follow_redirects=False
+    ) as client:
+
+        response = await client.get(
+            f"{PIKA_BASE}/v1/media/jobs/{request_id}",
+            headers=headers,
+        )
+
+        response.raise_for_status()
+        job = response.json()
+
+        status = job.get("status")
+
+        if status == "completed":
+
+            result = await client.get(
+                f"{PIKA_BASE}/v1/media/jobs/"
+                f"{request_id}/content",
+                headers=headers,
+            )
+
+            result.raise_for_status()
+
+            url = result.json().get("url")
+
+            if not url:
+                raise RuntimeError(
+                    "Completed job returned no media URL."
+                )
+
+            return json.dumps({
+                "status": "completed",
+                "request_id": request_id,
+                "media_url": url,
+            })
+
+        return json.dumps({
+            "status": status,
+            "request_id": request_id,
+            "error": job.get("error"),
+        })
+
+
+@mcp.tool()
+async def animate_keyframes(
+    prompt: str,
+    start_image_url: str,
+    end_image_url: Optional[str] = None,
+    duration: int = 5,
+    resolution: str = "720p",
+    audio: str = "off",
+    confirmed: bool = False,
+) -> str:
+    """
+    Animate approved keyframes with Kling 3.0.
+
+    Requires explicit user approval.
+    Never discard the requested end frame.
+    Return a job ID for status polling.
+    """
+
+    if not confirmed:
+        return json.dumps({
+            "status": "awaiting_approval",
+            "message": (
+                "Explicit animation approval is required."
+            ),
+        })
+
+    validate_https_url(start_image_url)
+
+    if end_image_url:
+        validate_https_url(end_image_url)
+
+    if duration not in (5, 10):
+        raise ValueError("Duration must be 5 or 10.")
+
+    if resolution not in ("720p", "1080p"):
+        raise ValueError("Unsupported resolution.")
+
+    if audio not in ("on", "off"):
+        raise ValueError("Audio must be on or off.")
+
+    payload = {
+        "image_url": start_image_url,
+        "prompt": prompt.strip(),
+        "duration": duration,
+        "resolution": resolution,
+        "audio": audio,
+    }
+
+    if end_image_url:
+        payload["tail_image_url"] = end_image_url
+
+    headers = {
+        "X-API-Key": PIKA_API_KEY,
+        "Content-Type": "application/json",
+    }
+
+    async with httpx.AsyncClient(
+        timeout=60,
+        follow_redirects=False
+    ) as client:
+
+        response = await client.post(
+            f"{PIKA_BASE}/v1/media/kling/"
+            "kling-3.0/image-to-video",
+            headers=headers,
+            json=payload,
+        )
+
+        response.raise_for_status()
+
+        request_id = response.json().get("id")
+
+        if not request_id:
+            raise RuntimeError(
+                "Kling did not return a job ID."
+            )
+
+    return json.dumps({
+        "status": "submitted",
+        "request_id": request_id,
+        "duration": duration,
+        "resolution": resolution,
+        "end_frame_included": bool(end_image_url),
+    })
+
+
+@app.get("/api/reference-health")
+async def reference_health():
+
+    return {
+        "status": "ready",
+        "api_key_configured": bool(PIKA_API_KEY),
+        "reference_model": REFERENCE_MODEL,
+        "file_ingestion": True,
+        "max_image_mb": 20,
+        "tools": [
+            "import_character_reference",
+            "generate_keyframe",
+            "check_generation_status",
+            "animate_keyframes",
+        ],
+    }
+
+# ============================================================
+# END CHARACTER REFERENCE INTEGRATION
+# Keep your original app.mount(...) below this block.
+# ============================================================
 app.mount("/", mcp.streamable_http_app())
