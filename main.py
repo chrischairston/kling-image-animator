@@ -37,6 +37,7 @@ async def wait_and_get_url(request_id: str) -> str:
 
 @mcp.tool()
 async def generate_image(prompt: str, aspect_ratio: str = "16:9") -> str:
+    """Generate a start or end frame image using Seedream 5.0 Lite first (cheaper) and return its URL."""
     headers = {"X-API-Key": PIKA_API_KEY, "Content-Type": "application/json"}
     candidates = [
         ("bytedance/seedream-5.0-lite/text-to-image", {"prompt": prompt.strip(), "aspect_ratio": aspect_ratio}),
@@ -64,6 +65,7 @@ async def generate_video(
     audio: str = "off",
     model: str = "kling",
 ) -> str:
+    """Animate 1 or 2 frame URLs into a 5s or 10s Kling or Pika video."""
     dur = 10 if duration == 10 else 5
     res = "1080p" if resolution == "1080p" else "720p"
     headers = {"X-API-Key": PIKA_API_KEY, "Content-Type": "application/json"}
@@ -107,6 +109,7 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 
 @app.post("/api/upload")
 async def upload_existing_image(file: UploadFile = File(...)):
+    """2-step Pika presigned upload for saved ChatGPT character/frame images."""
     content = await file.read()
     content_type = file.content_type or "image/png"
     headers = {"X-API-Key": PIKA_API_KEY, "Content-Type": "application/json"}
@@ -191,7 +194,7 @@ img, video { width: 100%; border-radius: 6px; margin-top: 10px; }
 </div>
 <script>
 function renderFrameResult(targetId, url) {
-  document.getElementById(targetId).innerHTML = '<p style="word-break:break-all;font-size:12px;color:#9ca3af;">' + url + '</p><img src="' + url + '"><button class="sec" onclick="document.getElementById(\\'startUrl\\').value=\\'' + url + '\\'">Set as Start Frame</button><button class="sec" onclick="document.getElementById(\\'endUrl\\').value=\\'' + url + '\\'">Set as End Frame</button>';
+  document.getElementById(targetId).innerHTML = '<p style="word-break:break-all;font-size:12px;color:#9ca3af;">' + url + '</p><img src="' + url + '"><button class="sec" onclick="document.getElementById(\'startUrl\').value=\'' + url + '\'">Set as Start Frame</button><button class="sec" onclick="document.getElementById(\'endUrl\').value=\'' + url + '\'">Set as End Frame</button>';
 }
 async function upImg() {
   const file = document.getElementById('fileInput').files[0];
@@ -212,40 +215,41 @@ async function genImg() {
     const r = await fetch('/api/image', { method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ prompt: document.getElementById('imgPrompt').value, aspect_ratio: document.getElementById('aspect').value }) });
     const d = await r.json();
-if (!r.ok) throw new Error(JSON.stringify(d));
-renderFrameResult('imgOut', d.image_url);
-} catch(e) { alert('Error: ' + e); }
-btn.disabled = false; btn.innerText = 'Generate Frame';
+    if (!r.ok) throw new Error(JSON.stringify(d));
+    renderFrameResult('imgOut', d.image_url);
+  } catch(e) { alert('Error: ' + e); }
+  btn.disabled = false; btn.innerText = 'Generate Frame';
 }
 async function genVid() {
-const btn = document.getElementById('vidBtn'); btn.disabled = true; btn.innerText = 'Generating Video (1-3 mins)...';
-try {
-const r = await fetch('/api/video', { method: 'POST', headers: {'Content-Type': 'application/json'},
-body: JSON.stringify({
-start_image_url: document.getElementById('startUrl').value,
-end_image_url: document.getElementById('endUrl').value,
-prompt: document.getElementById('vidPrompt').value,
-model: document.getElementById('model').value,
-duration: document.getElementById('dur').value,
-resolution: document.getElementById('res').value,
-audio: document.getElementById('audio').value
-}) });
-const d = await r.json();
-if (!r.ok) throw new Error(JSON.stringify(d));
-document.getElementById('vidOut').innerHTML = 'Download MP4';
-} catch(e) { alert('Error: ' + e); }
-btn.disabled = false; btn.innerText = 'Generate Video';
+  const btn = document.getElementById('vidBtn'); btn.disabled = true; btn.innerText = 'Generating Video (1-3 mins)...';
+  try {
+    const r = await fetch('/api/video', { method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        start_image_url: document.getElementById('startUrl').value,
+        end_image_url: document.getElementById('endUrl').value,
+        prompt: document.getElementById('vidPrompt').value,
+        model: document.getElementById('model').value,
+        duration: document.getElementById('dur').value,
+        resolution: document.getElementById('res').value,
+        audio: document.getElementById('audio').value
+      }) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(JSON.stringify(d));
+    document.getElementById('vidOut').innerHTML = '<video controls src="' + d.video_url + '"></video><a href="/download?url=' + encodeURIComponent(d.video_url) + '"><button>Download MP4</button></a>';
+  } catch(e) { alert('Error: ' + e); }
+  btn.disabled = false; btn.innerText = 'Generate Video';
 }
+</script>
+</body>
+</html>"""
 
-
-"""
 @app.get("/download")
 async def download_video(url: str):
-async def stream():
-async with httpx.AsyncClient(timeout=120) as client:
-async with client.stream("GET", url) as r:
-async for chunk in r.aiter_bytes():
-yield chunk
-return StreamingResponse(stream(), media_type="video/mp4", headers={"Content-Disposition": "attachment; filename=video.mp4"})
-app.mount("/", mcp.streamable_http_app())
+    async def stream():
+        async with httpx.AsyncClient(timeout=120) as client:
+            async with client.stream("GET", url) as r:
+                async for chunk in r.aiter_bytes():
+                    yield chunk
+    return StreamingResponse(stream(), media_type="video/mp4", headers={"Content-Disposition": "attachment; filename=video.mp4"})
 
+app.mount("/", mcp.streamable_http_app())
