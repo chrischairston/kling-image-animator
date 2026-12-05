@@ -395,9 +395,10 @@ async def fetch_chatgpt_image(
         if host.strip()
     )
 
-    if urlparse(url).hostname.lower() not in allowed_hosts:
+    host = (urlparse(url).hostname or "").lower()
+    if host not in allowed_hosts:
         raise ValueError(
-            "File download host is not authorized."
+            f"File download host is not authorized: {host}"
         )
 
     content = bytearray()
