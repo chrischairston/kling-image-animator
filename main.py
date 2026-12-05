@@ -2,6 +2,7 @@ import os
 import json
 import asyncio
 from typing_extensions import TypedDict, NotRequired
+from typing import Optional
 from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, Body, UploadFile, File
