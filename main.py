@@ -382,12 +382,11 @@ async def fetch_chatgpt_image(
 
     # Restrict downloads to trusted file-hosting domains.
     # Configure additional exact hosts in Render if needed.
-      allowed_hosts = {
-        "files.oaiusercontent.com",
+    allowed_hosts = {
+            "files.oaiusercontent.com",
         "cdn.openai.com",
         "oaisdmntpreastus2.blob.core.windows.net",
     }
-
     allowed_hosts.update(
         host.strip().lower()
         for host in os.environ.get(
