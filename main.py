@@ -37,9 +37,71 @@ async def wait_and_get_url(request_id: str) -> str:
     raise TimeoutError("Pika job timed out.")
 
 @mcp.tool()
-async def generate_image(prompt: str, aspect_ratio: str = "16:9") -> str:
-    """Generate a start or end frame image using Seedream 5.0 Lite first (cheaper) and return its URL."""
+async def generate_image(
+    prompt: str,
+    aspect_ratio: str = "16:9",
+    reference_image_urls: Optional[list[str]] = None,
+    frame_type: str = "start",
+    previous_frame_url: Optional[str] = None,
+) -> str:
+    """Generate a start or end frame image using low-cost Seedream models (~$0.018-$0.03) with optional character references and automatic polling."""
     headers = {"X-API-Key": PIKA_API_KEY, "Content-Type": "application/json"}
+
+    if reference_image_urls:
+        if frame_type not in ("start", "end"):
+            raise ValueError("Frame type must be 'start' or 'end'.")
+        if aspect_ratio not in ("9:16", "16:9", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9"):
+            raise ValueError("Unsupported aspect ratio.")
+
+        image_urls = list(reference_image_urls)
+        if frame_type == "end":
+            if not previous_frame_url:
+                raise ValueError("An approved start frame URL is required for end-frame generation.")
+            image_urls.insert(0, previous_frame_url)
+
+        image_urls = list(dict.fromkeys(image_urls))
+        if len(image_urls) > 10:
+            raise ValueError("A maximum of 10 references is supported.")
+        for url in image_urls:
+            validate_https_url(url)
+
+        identity_instruction = (
+            "Create one cinematic photographic frame, not a character sheet or collage. "
+            "Preserve the established character's facial identity, skin tone, hair, age, physique, "
+            "costume, and distinguishing features. Use the supplied images as visual reference. "
+        )
+        if frame_type == "end":
+            identity_instruction += (
+                "The first reference is the approved start frame. Maintain scene continuity, "
+                "lighting, wardrobe, environment, and character identity while implementing "
+                "the requested change in action. "
+            )
+
+        payload = {
+            "prompt": f"{identity_instruction}\n\n{prompt.strip()}",
+            "image_urls": image_urls,
+            "aspect_ratio": aspect_ratio,
+        }
+        async with httpx.AsyncClient(timeout=60, follow_redirects=False) as client:
+            r = await client.post(
+                f"{PIKA_BASE}/v1/media/{REFERENCE_MODEL}",
+                headers=headers,
+                json=payload,
+            )
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}: {r.text}")
+            request_id = r.json().get("id")
+            if not request_id:
+                raise RuntimeError("Pika did not return a job ID.")
+            url = await wait_and_get_url(request_id)
+            return json.dumps({
+                "status": "completed",
+                "image_url": url,
+                "frame_type": frame_type,
+                "aspect_ratio": aspect_ratio,
+                "model": REFERENCE_MODEL,
+            })
+
     candidates = [
         ("bytedance/seedream-5.0-lite/text-to-image", {"prompt": prompt.strip(), "aspect_ratio": aspect_ratio}),
         ("bytedance/seedream-4.5/text-to-image", {"prompt": prompt.strip(), "aspect_ratio": aspect_ratio}),
@@ -691,58 +753,12 @@ async def animate_keyframes(
         raise ValueError("Unsupported resolution.")
 
     if audio not in ("on", "off"):
-        raise ValueError("Audio must be on or off.")
-
-    payload = {
-        "image_url": start_image_url,
-        "prompt": prompt.strip(),
-        "duration": duration,
-        "resolution": resolution,
-        "audio": audio,
-    }
-
-    if end_image_url:
-        payload["tail_image_url"] = end_image_url
-
-    headers = {
-        "X-API-Key": PIKA_API_KEY,
-        "Content-Type": "application/json",
-    }
-
-    async with httpx.AsyncClient(
-        timeout=60,
-        follow_redirects=False
-    ) as client:
-
-        response = await client.post(
-            f"{PIKA_BASE}/v1/media/kling/"
-            "kling-3.0/image-to-video",
-            headers=headers,
-            json=payload,
-        )
-
-        response.raise_for_status()
-
-        request_id = response.json().get("id")
-
-        if not request_id:
-            raise RuntimeError(
-                "Kling did not return a job ID."
-            )
-
-    return json.dumps({
-        "status": "submitted",
-        "request_id": request_id,
-        "duration": duration,
-        "resolution": resolution,
-        "end_frame_included": bool(end_image_url),
-    })
-
+        
 
 @app.get("/api/reference-health")
 async def reference_health():
 
-    return {
+        return {
         "status": "ready",
         "api_key_configured": bool(PIKA_API_KEY),
         "reference_model": REFERENCE_MODEL,
@@ -750,12 +766,12 @@ async def reference_health():
         "max_image_mb": 20,
         "tools": [
             "import_character_reference",
-            "generate_keyframe",
-            "check_generation_status",
-            "animate_keyframes",
+            "generate_image",
+            "generate_video",
         ],
     }
 
+        
 # ============================================================
 # END CHARACTER REFERENCE INTEGRATION
 # Keep your original app.mount(...) below this block.
