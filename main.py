@@ -1,7 +1,266 @@
+import os
+import json
+import asyncio
+from typing import Optional
+from typing_extensions import TypedDict, NotRequired
+from urllib.parse import urlparse
+from contextlib import asynccontextmanager
+import httpx
+from fastapi import FastAPI, Body, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, HTMLResponse
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
-import os import json import asyncio from typing import Optional from typing_extensions import TypedDict, NotRequired from urllib.parse import urlparse from contextlib import asynccontextmanager import httpx from fastapi import FastAPI, Body, UploadFile, File from fastapi.middleware.cors import CORSMiddleware from fastapi.responses import StreamingResponse, HTMLResponse from mcp.server.fastmcp import FastMCP from mcp.server.transport_security import TransportSecuritySettings PIKA_BASE = "https://pika.art" PIKA_API_KEY = os.environ.get("PIKA_API_KEY") MAX_IMAGE_BYTES = 20 * 1024 * 1024 REFERENCE_MODEL = os.environ.get( "PIKA_REFERENCE_MODEL", "bytedance/seedream-5.0-flash/image-to-image", ) mcp = FastMCP( "Kling Image Animator", stateless_http=True, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False), ) class OpenAIFile(TypedDict): download_url: str file_id: str mime_type: NotRequired[str] file_name: NotRequired[str] def validate_https_url(url: str): parsed = urlparse(url) if parsed.scheme != "https" or not parsed.hostname: raise ValueError("A valid HTTPS image URL is required.") if parsed.username or parsed.password: raise ValueError("Embedded credentials are not allowed.") def detect_image_type(content: bytes) -> str: if content.startswith(b"\x89PNG\r\n\x1a\n"): return "image/png" if content.startswith(b"\xff\xd8\xff"): return "image/jpeg" if content.startswith(b"RIFF") and content[8:12] == b"WEBP": return "image/webp" raise ValueError("Unsupported image. Use PNG, JPEG, or WebP.") async def wait_and_get_url(request_id: str) -> str: headers = {"X-API-Key": PIKA_API_KEY} async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client: for _ in range(150): r = await client.get(f"{PIKA_BASE}/v1/media/jobs/{request_id}", headers=headers) r.raise_for_status() job = r.json() if job.get("status") == "completed": cr = await client.get(f"{PIKA_BASE}/v1/media/jobs/{request_id}/content", headers=headers) cr.raise_for_status() return cr.json().get("url") if job.get("status") == "failed": raise RuntimeError(str(job.get("error"))) await asyncio.sleep(3) raise TimeoutError("Pika job timed out.") async def upload_reference_bytes(content: bytes) -> str: if not content: raise ValueError("Image is empty.") if len(content) > MAX_IMAGE_BYTES: raise ValueError("Image exceeds 20 MB.") content_type = detect_image_type(content) headers = { "X-API-Key": PIKA_API_KEY, "Content-Type": "application/json", } async with httpx.AsyncClient(timeout=90, follow_redirects=False) as client: response = await client.post( f"{PIKA_BASE}/v1/media/uploads", headers=headers, json={ "content_type": content_type, "size_bytes": len(content), }, ) response.raise_for_status() data = response.json() upload_url = data["upload_url"] image_url = data.get("url") or data.get("file_url") or data.get("image_url") if not image_url: raise RuntimeError("Pika upload did not return a public image URL.") result = await client.put( upload_url, content=content, headers={"Content-Type": content_type}, ) result.raise_for_status() return image_url async def fetch_chatgpt_image(reference_image: OpenAIFile) -> bytes: url = reference_image["download_url"] validate_https_url(url) allowed_hosts = { "https://oaiusercontent.com", "https://openai.com", "oaisdmntpreastus2.blob.core.windows.net", } allowed_hosts.update( host.strip().lower() for host in os.environ.get("OPENAI_FILE_HOSTS", "").split(",") if host.strip() ) host = (urlparse(url).hostname or "").lower() if host not in allowed_hosts: raise ValueError(f"File download host is not authorized: {host}") content = bytearray() async with httpx.AsyncClient(timeout=90, follow_redirects=False) as client: async with client.stream("GET", url) as response: response.raise_for_status() async for chunk in response.aiter_bytes(): content.extend(chunk) if len(content) > MAX_IMAGE_BYTES: raise ValueError("Image exceeds 20 MB.") return bytes(content) @mcp.tool( meta={ "openai/fileParams": ["reference_image"], } ) async def import_character_reference( character_name: str, reference_image: OpenAIFile, ) -> str: """Import the actual character reference image uploaded or selected by the user inside ChatGPT. Transfer the image to Pika and return its public reference_image_url. This operation does not generate an image or video. """ content = await fetch_chatgpt_image(reference_image) image_url = await upload_reference_bytes(content) return json.dumps({ "status": "completed", "character_name": character_name, "reference_image_url": image_url, "file_id": reference_image["file_id"], "bytes_transferred": len(content), }) @mcp.tool() async def generate_image( prompt: str, aspect_ratio: str = "16:9", reference_image_urls: Optional[list[str]] = None, frame_type: str = "start", previous_frame_url: Optional[str] = None, ) -> str: """Generate a start or end frame image using low-cost Seedream models (~$0.018-$0.03) with optional character reference images and automatic polling.""" headers = {"X-API-Key": PIKA_API_KE
+PIKA_BASE = "https://pika.art"
+PIKA_API_KEY = os.environ.get("PIKA_API_KEY")
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+REFERENCE_MODEL = os.environ.get(
+    "PIKA_REFERENCE_MODEL",
+    "bytedance/seedream-5.0-flash/image-to-image",
+)
+
+mcp = FastMCP(
+    "Kling Image Animator",
+    stateless_http=True,
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
 
 
+class OpenAIFile(TypedDict):
+    download_url: str
+    file_id: str
+    mime_type: NotRequired[str]
+    file_name: NotRequired[str]
+
+
+def validate_https_url(url: str):
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("A valid HTTPS image URL is required.")
+    if parsed.username or parsed.password:
+        raise ValueError("Embedded credentials are not allowed.")
+
+
+def detect_image_type(content: bytes) -> str:
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+        return "image/webp"
+    raise ValueError("Unsupported image. Use PNG, JPEG, or WebP.")
+
+
+async def wait_and_get_url(request_id: str) -> str:
+    headers = {"X-API-Key": PIKA_API_KEY}
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+        for _ in range(150):
+            r = await client.get(f"{PIKA_BASE}/v1/media/jobs/{request_id}", headers=headers)
+            r.raise_for_status()
+            job = r.json()
+            if job.get("status") == "completed":
+                cr = await client.get(f"{PIKA_BASE}/v1/media/jobs/{request_id}/content", headers=headers)
+                cr.raise_for_status()
+                return cr.json().get("url")
+            if job.get("status") == "failed":
+                raise RuntimeError(str(job.get("error")))
+            await asyncio.sleep(3)
+    raise TimeoutError("Pika job timed out.")
+
+
+async def upload_reference_bytes(content: bytes) -> str:
+    if not content:
+        raise ValueError("Image is empty.")
+    if len(content) > MAX_IMAGE_BYTES:
+        raise ValueError("Image exceeds 20 MB.")
+
+    content_type = detect_image_type(content)
+    headers = {
+        "X-API-Key": PIKA_API_KEY,
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=90, follow_redirects=False) as client:
+        response = await client.post(
+            f"{PIKA_BASE}/v1/media/uploads",
+            headers=headers,
+            json={
+                "content_type": content_type,
+                "size_bytes": len(content),
+            },
+        )
+        response.raise_for_status()
+        data = response.json()
+        upload_url = data["upload_url"]
+        image_url = data.get("url") or data.get("file_url") or data.get("image_url")
+        if not image_url:
+            raise RuntimeError("Pika upload did not return a public image URL.")
+
+        result = await client.put(
+            upload_url,
+            content=content,
+            headers={"Content-Type": content_type},
+        )
+        result.raise_for_status()
+        return image_url
+
+
+async def fetch_chatgpt_image(reference_image: OpenAIFile) -> bytes:
+    url = reference_image["download_url"]
+    validate_https_url(url)
+
+    allowed_hosts = {
+        "https://oaiusercontent.com",
+        "https://openai.com",
+        "oaisdmntpreastus2.blob.core.windows.net",
+    }
+    allowed_hosts.update(
+        host.strip().lower()
+        for host in os.environ.get("OPENAI_FILE_HOSTS", "").split(",")
+        if host.strip()
+    )
+
+    host = (urlparse(url).hostname or "").lower()
+    if host not in allowed_hosts:
+        raise ValueError(f"File download host is not authorized: {host}")
+
+    content = bytearray()
+    async with httpx.AsyncClient(timeout=90, follow_redirects=False) as client:
+        async with client.stream("GET", url) as response:
+            response.raise_for_status()
+            async for chunk in response.aiter_bytes():
+                content.extend(chunk)
+                if len(content) > MAX_IMAGE_BYTES:
+                    raise ValueError("Image exceeds 20 MB.")
+    return bytes(content)
+
+
+@mcp.tool(
+    meta={
+        "openai/fileParams": ["reference_image"],
+    }
+)
+async def import_character_reference(
+    character_name: str,
+    reference_image: OpenAIFile,
+) -> str:
+    """Import the actual character reference image uploaded or selected by the user inside ChatGPT.
+
+    Transfer the image to Pika and return its public reference_image_url.
+    This operation does not generate an image or video.
+    """
+    content = await fetch_chatgpt_image(reference_image)
+    image_url = await upload_reference_bytes(content)
+
+    return json.dumps({
+        "status": "completed",
+        "character_name": character_name,
+        "reference_image_url": image_url,
+        "file_id": reference_image["file_id"],
+        "bytes_transferred": len(content),
+    })
+
+
+@mcp.tool()
+async def generate_image(
+    prompt: str,
+    aspect_ratio: str = "16:9",
+    reference_image_urls: Optional[list[str]] = None,
+    frame_type: str = "start",
+    previous_frame_url: Optional[str] = None,
+) -> str:
+    """Generate a start or end frame image using low-cost Seedream models (~$0.018-$0.03) with optional character reference images and automatic polling."""
+    headers = {"X-API-Key": PIKA_API_KEY, "Content-Type": "application/json"}
+
+    # Mode 1: Character-reference or end-frame continuity generation
+    if reference_image_urls:
+        if frame_type not in ("start", "end"):
+            raise ValueError("Frame type must be 'start' or 'end'.")
+        if aspect_ratio not in ("9:16", "16:9", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9"):
+            raise ValueError("Unsupported aspect ratio.")
+
+        image_urls = list(reference_image_urls)
+        if frame_type == "end":
+            if not previous_frame_url:
+                raise ValueError("An approved start frame URL is required for end-frame generation.")
+            image_urls.insert(0, previous_frame_url)
+
+        image_urls = list(dict.fromkeys(image_urls))
+        if len(image_urls) > 10:
+            raise ValueError("A maximum of 10 references is supported.")
+        for url in image_urls:
+            validate_https_url(url)
+
+        identity_instruction = (
+            "Create one cinematic photographic frame, not a character sheet or collage. "
+            "Preserve the established character's facial identity, skin tone, hair, age, physique, "
+            "costume, and distinguishing features. Use the supplied images as visual reference. "
+        )
+        if frame_type == "end":
+            identity_instruction += (
+                "The first reference is the approved start frame. Maintain scene continuity, "
+                "lighting, wardrobe, environment, and character identity while implementing "
+                "the requested change in action. "
+            )
+
+        payload = {
+            "prompt": f"{identity_instruction}\n\n{prompt.strip()}",
+            "image_urls": image_urls,
+            "aspect_ratio": aspect_ratio,
+        }
+        async with httpx.AsyncClient(timeout=60, follow_redirects=False) as client:
+            r = await client.post(
+                f"{PIKA_BASE}/v1/media/{REFERENCE_MODEL}",
+                headers=headers,
+                json=payload,
+            )
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}: {r.text}")
+            request_id = r.json().get("id")
+            if not request_id:
+                raise RuntimeError("Pika did not return a job ID.")
+            url = await wait_and_get_url(request_id)
+            return json.dumps({
+                "status": "completed",
+                "image_url": url,
+                "frame_type": frame_type,
+                "aspect_ratio": aspect_ratio,
+                "model": REFERENCE_MODEL,
+            })
+
+    # Mode 2: Standard text-to-image generation (no reference images)
+    candidates = [
+        ("bytedance/seedream-5.0-lite/text-to-image", {"prompt": prompt.strip(), "aspect_ratio": aspect_ratio}),
+        ("bytedance/seedream-4.5/text-to-image", {"prompt": prompt.strip(), "aspect_ratio": aspect_ratio}),
+    ]
+    errors = []
+    async with httpx.AsyncClient(timeout=60) as client:
+        for path, payload in candidates:
+            r = await client.post(f"{PIKA_BASE}/v1/media/{path}", headers=headers, json=payload)
+            if r.status_code == 200 and "application/json" in r.headers.get("content-type", ""):
+                data = r.json()
+                if data.get("id"):
+                    url = await wait_and_get_url(data["id"])
+                    return json.dumps({"status": "completed", "image_url": url})
+            errors.append(f"{path} -> {r.status_code} (loc={r.headers.get('location')}): {r.text[:120]}")
+    raise RuntimeError(" | ".join(errors))
+
+
+@mcp.tool()
+async def generate_video(
+    prompt: str,
+    start_image_url: str,
+    end_image_url: Optional[str] = None,
+    duration: int = 5,
+    resolution: str = "720p",
+    audio: str = "off",
+    model: str = "kling",
+) -> str:
+    """Animate 1 or 2 frame URLs into a 5s or 10s Kling or Pika video with automatic polling."""
+    dur = 10 if duration == 10 else 5
+    res = "1080p" if resolution == "1080p" else "720p"
+    headers = {"X-API-Key": PIKA_API_KEY, "Content-Type": "application/json"}
 async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
 if model.lower() == "pika":
 ep = f"{PIKA_BASE}/v1/media/pika/pikaframes/image-to-video"
@@ -192,5 +451,12 @@ return {
 ],
 }
 app.mount("/", mcp.streamable_http_app())
-### Quick Final Checklist 1. **Replace & Commit:** Paste this full script into `main.py` on GitHub and commit changes so **Render** auto-deploys. 2. **Refresh in ChatGPT:** Open `chatgpt.com` (Desktop view) > **Settings > Apps/Plugins** > select **Kling Image Animator** > click **Refresh** to verify only those **3 tools** appear. 3. **Start a New Chat:** Open a fresh chat in the ChatGPT app and run a quick test with your reference image or prompt. <FollowUp> Once Render finishes deploying and you refresh the connector in ChatGPT, let me know if **all 3 tools register cleanly** or if any error pops up during your first test run. </FollowUp>
 
+### Quick Final Checklist
+1.  **Replace & Commit:** Paste this full script into `main.py` on GitHub and commit changes so **Render** auto-deploys.
+2.  **Refresh in ChatGPT:** Open `chatgpt.com` (Desktop view) > **Settings > Apps/Plugins** > select **Kling Image Animator** > click **Refresh** to verify only those **3 tools** appear.
+3.  **Start a New Chat:** Open a fresh chat in the ChatGPT app and run a quick test with your reference image or prompt.
+
+<FollowUp>
+Once Render finishes deploying and you refresh the connector in ChatGPT, let me know if **all 3 tools register cleanly** or if any error pops up during your first test run.
+</FollowUp>
