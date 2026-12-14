@@ -1,6 +1,9 @@
 import os
 import json
 import asyncio
+import hashlib
+import hmac
+import re
 from typing_extensions import TypedDict, NotRequired
 from typing import Optional
 from contextlib import asynccontextmanager
@@ -178,8 +181,61 @@ async def _generate_video(
     try:
         video_url = await asyncio.wait_for(wait_and_get_url(request_id), timeout=polling_seconds)
     except TimeoutError:
-        return json.dumps({"status": "submitted", "request_id": request_id})
+        return json.dumps({"status": "submitted", "request_id": request_id, "status_token": _video_status_token(request_id)})
     return json.dumps({"status": "completed", "request_id": request_id, "video_url": video_url, "download_url": video_url})
+
+
+# Only the two explicitly approved pre-token Lily jobs can be checked by ID alone.
+# Store hashes, not the job IDs or any credentials, in the repository.
+_LEGACY_VIDEO_STATUS_HASHES = {
+    "82c45cc78c4416681a8061126780e9b51726c9252f6f1de075f5cca29f656dd7",
+    "d4add400480dfb73930d6c810c705f4cf9c6b4fda0a93d749072e82ea540a9c7",
+}
+_VIDEO_JOB_ID = re.compile(r"media_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _video_status_token(request_id: str) -> str:
+    if not PIKA_API_KEY:
+        raise RuntimeError("Pika connection is not configured.")
+    return hmac.new(
+        PIKA_API_KEY.encode(),
+        ("kling-video-status-v1:" + request_id).encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+@mcp.tool()
+async def check_generation_status(request_id: str, status_token: Optional[str] = None) -> str:
+    """Read an existing video job. Use the request_id and status_token from Animate; this never starts a render."""
+    if not _VIDEO_JOB_ID.fullmatch(request_id):
+        raise ValueError("Invalid video job ID.")
+    legacy = hashlib.sha256(request_id.encode()).hexdigest() in _LEGACY_VIDEO_STATUS_HASHES
+    token_matches = (
+        status_token is not None
+        and re.fullmatch(r"[0-9a-f]{64}", status_token) is not None
+        and hmac.compare_digest(status_token, _video_status_token(request_id))
+    )
+    if not (legacy or token_matches):
+        raise ValueError("Use the status token returned with this job ID.")
+
+    headers = {"X-API-Key": PIKA_API_KEY}
+    endpoint = f"{PIKA_BASE}/v1/media/jobs/{request_id}"
+    async with httpx.AsyncClient(timeout=12, follow_redirects=False) as client:
+        response = await client.get(endpoint, headers=headers)
+        response.raise_for_status()
+        status = response.json().get("status")
+        if status not in {"queued", "running", "completed", "failed", "cancelled", "canceled"}:
+            raise RuntimeError("Pika returned an unrecognized job status.")
+        result = {"status": status, "request_id": request_id}
+        if status == "completed":
+            response = await client.get(f"{endpoint}/content", headers=headers)
+            response.raise_for_status()
+            url = response.json().get("url")
+            if not isinstance(url, str) or not url.startswith("https://"):
+                raise RuntimeError("Pika did not return a video download URL.")
+            result.update(video_url=url, download_url=url)
+    return json.dumps(result)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
