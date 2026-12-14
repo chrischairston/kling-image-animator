@@ -129,6 +129,20 @@ async def generate_video(
     model: str = "kling",
 ) -> str:
     """Animate 1 or 2 frame URLs into a 5s or 10s Kling or Pika video."""
+    return await _generate_video(prompt, start_image_url, end_image_url, duration, resolution, audio, model, polling_seconds=18.0)
+
+
+async def _generate_video(
+    prompt: str,
+    start_image_url: str,
+    end_image_url: Optional[str] = None,
+    duration: int = 5,
+    resolution: str = "720p",
+    audio: str = "off",
+    model: str = "kling",
+    *,
+    polling_seconds: Optional[float] = None,
+) -> str:
     dur = 10 if duration == 10 else 5
     res = "1080p" if resolution == "1080p" else "720p"
     headers = {"X-API-Key": PIKA_API_KEY, "Content-Type": "application/json"}
@@ -152,15 +166,20 @@ async def generate_video(
                 "audio": "on" if audio == "on" else "off",
             }
             if end_image_url:
-                body["tail_image_url"] = end_image_url
+                body["last_frame_url"] = end_image_url
+            # Never silently submit a start-only render for a two-frame request.
             r = await client.post(ep, headers=headers, json=body)
-            if r.status_code == 422 and end_image_url:
-                body.pop("tail_image_url", None)
-                r = await client.post(ep, headers=headers, json=body)
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}: {r.text}")
-        video_url = await wait_and_get_url(r.json()["id"])
-    return json.dumps({"status": "completed", "video_url": video_url, "download_url": video_url})
+        request_id = r.json()["id"]
+    if polling_seconds is None:
+        video_url = await wait_and_get_url(request_id)
+        return json.dumps({"status": "completed", "video_url": video_url, "download_url": video_url})
+    try:
+        video_url = await asyncio.wait_for(wait_and_get_url(request_id), timeout=polling_seconds)
+    except TimeoutError:
+        return json.dumps({"status": "submitted", "request_id": request_id})
+    return json.dumps({"status": "completed", "request_id": request_id, "video_url": video_url, "download_url": video_url})
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -200,7 +219,7 @@ async def rest_generate_image(data: dict = Body(...)):
 
 @app.post("/api/video")
 async def rest_generate_video(data: dict = Body(...)):
-    res = await generate_video(
+    res = await _generate_video(
         prompt=data["prompt"],
         start_image_url=data["start_image_url"],
         end_image_url=data.get("end_image_url") or None,
@@ -545,3 +564,4 @@ async def reference_health():
 # Keep your original app.mount(...) below this block.
 # ============================================================
 app.mount("/", mcp.streamable_http_app())
+
