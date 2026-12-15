@@ -8,7 +8,7 @@ from typing_extensions import TypedDict, NotRequired
 from typing import Optional
 from contextlib import asynccontextmanager
 import httpx
-from fastapi import FastAPI, Body, UploadFile, File
+from fastapi import FastAPI, Body, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, HTMLResponse
 from mcp.server.fastmcp import FastMCP
@@ -247,23 +247,25 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 
 @app.post("/api/upload")
 async def upload_existing_image(file: UploadFile = File(...)):
-    """2-step Pika presigned upload for saved ChatGPT character/frame images."""
-    content = await file.read()
-    content_type = file.content_type or "image/png"
-    headers = {"X-API-Key": PIKA_API_KEY, "Content-Type": "application/json"}
-    async with httpx.AsyncClient(timeout=60) as client:
-        r1 = await client.post(
-            f"{PIKA_BASE}/v1/media/uploads",
-            headers=headers,
-            json={"content_type": content_type, "size_bytes": len(content)},
-        )
-        r1.raise_for_status()
-        up_data = r1.json()
-        upload_url = up_data["upload_url"]
-        public_url = up_data.get("url") or up_data.get("file_url") or up_data.get("image_url")
-        r2 = await client.put(upload_url, content=content, headers={"Content-Type": content_type})
-        r2.raise_for_status()
-        return {"status": "completed", "image_url": public_url}
+    """Transfer an uploaded PNG, JPEG or WebP through the shared Pika uploader."""
+    try:
+        content = await file.read(MAX_IMAGE_BYTES + 1)
+    finally:
+        await file.close()
+
+    if len(content) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image exceeds 20 MiB.")
+    if not content:
+        raise HTTPException(status_code=400, detail="Image is empty.")
+
+    try:
+        image_url = await upload_reference_bytes(content)
+    except ValueError as exc:
+        raise HTTPException(status_code=415, detail="Use a PNG, JPEG or WebP image.") from exc
+    except (httpx.HTTPError, RuntimeError, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=502, detail="Pika could not accept the reference image.") from exc
+
+    return {"status": "completed", "image_url": image_url}
 
 @app.post("/api/image")
 async def rest_generate_image(data: dict = Body(...)):
