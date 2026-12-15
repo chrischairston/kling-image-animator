@@ -584,6 +584,7 @@ async def fetch_chatgpt_image(
         "files.oaiusercontent.com",
         "cdn.openai.com",
         "oaisdmntpreastus2.blob.core.windows.net",
+        "oaisdmntpreastus3.blob.core.windows.net",
     }
     allowed_hosts.update(
         host.strip().lower()
