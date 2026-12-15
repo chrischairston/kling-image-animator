@@ -133,7 +133,7 @@ async def generate_video(
     model: str = "kling",
 ) -> str:
     """Animate 1 or 2 frame URLs into a 5s or 10s Kling or Pika video."""
-    return await _generate_video(prompt, start_image_url, end_image_url, duration, resolution, audio, model, polling_seconds=18.0)
+    return await _generate_video(prompt, start_image_url, end_image_url, duration, resolution, audio, model, return_receipt=True)
 
 
 async def _generate_video(
@@ -145,7 +145,7 @@ async def _generate_video(
     audio: str = "off",
     model: str = "kling",
     *,
-    polling_seconds: Optional[float] = None,
+    return_receipt: bool = False,
 ) -> str:
     dur = 10 if duration == 10 else 5
     res = "1080p" if resolution == "1080p" else "720p"
@@ -159,7 +159,6 @@ async def _generate_video(
                 "duration": dur,
                 "resolution": res,
             }
-            r = await client.post(ep, headers=headers, json=body)
         else:
             ep = f"{PIKA_BASE}/v1/media/kling/kling-3.0/image-to-video"
             body = {
@@ -172,18 +171,25 @@ async def _generate_video(
             if end_image_url:
                 body["last_frame_url"] = end_image_url
             # Never silently submit a start-only render for a two-frame request.
+        try:
             r = await client.post(ep, headers=headers, json=body)
+        except httpx.TimeoutException as exc:
+            raise RuntimeError("Pika submission unconfirmed; check Pika API History before retrying.") from exc
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}: {r.text}")
         request_id = r.json()["id"]
-    if polling_seconds is None:
-        video_url = await wait_and_get_url(request_id)
-        return json.dumps({"status": "completed", "video_url": video_url, "download_url": video_url})
-    try:
-        video_url = await asyncio.wait_for(wait_and_get_url(request_id), timeout=polling_seconds)
-    except TimeoutError:
-        return json.dumps({"status": "submitted", "request_id": request_id, "status_token": _video_status_token(request_id), "zapier_status_ticket": _make_zapier_ticket(request_id)})
-    return json.dumps({"status": "completed", "request_id": request_id, "video_url": video_url, "download_url": video_url})
+    if return_receipt:
+        # Return the provider receipt before polling so ChatGPT can hand it to Zapier.
+        if not isinstance(request_id, str) or not _VIDEO_JOB_ID.fullmatch(request_id):
+            raise RuntimeError("Pika did not return a usable job ID; check History before retrying.")
+        return json.dumps({
+            "status": "submitted",
+            "request_id": request_id,
+            "status_token": _video_status_token(request_id),
+            "zapier_status_ticket": _make_zapier_ticket(request_id),
+        })
+    video_url = await wait_and_get_url(request_id)
+    return json.dumps({"status": "completed", "video_url": video_url, "download_url": video_url})
 
 
 # Only the two explicitly approved pre-token Lily jobs can be checked by ID alone.
@@ -594,8 +600,14 @@ async def fetch_chatgpt_image(
         if host.strip()
     )
 
-    host = (urlparse(url).hostname or "").lower()
-    if host not in allowed_hosts:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.port not in (None, 443):
+        raise ValueError("ChatGPT attachment URLs must use the standard HTTPS port.")
+    # ChatGPT's managed attachment storage uses region-specific hosts in
+    # OpenAI's documented oaiusercontent.com domain. Match only this one family.
+    managed_host = re.fullmatch(r"sdmntpre[a-z0-9]{1,40}\.oaiusercontent\.com", host)
+    if host not in allowed_hosts and not managed_host:
         raise ValueError(
             f"File download host is not authorized: {host}"
         )
