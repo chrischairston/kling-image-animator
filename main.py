@@ -621,5 +621,166 @@ async def reference_health():
 # END CHARACTER REFERENCE INTEGRATION
 # Keep your original app.mount(...) below this block.
 # ============================================================
+
+# Optional MCP App. Opening the picker does not upload or generate anything.
+REFERENCE_PICKER_ORIGIN = "https://kling-image-animator.onrender.com"
+REFERENCE_PICKER_URI = "ui://kling-image-animator/reference-picker.html"
+
+@mcp.tool(meta={"ui": {"resourceUri": REFERENCE_PICKER_URI}})
+async def open_reference_uploader() -> str:
+    """Open a picker to upload a character reference, start frame or end frame.
+    This only opens the interface. The user chooses the image and explicitly
+    uploads it. It never generates an image or video.
+    """
+    return "Choose an image and its frame role in the Reference Uploader. No generation is started."
+
+@mcp.resource(
+    REFERENCE_PICKER_URI,
+    name="Kling Reference Uploader",
+    mime_type="text/html;profile=mcp-app",
+    meta={"ui": {"csp": {"connectDomains": [REFERENCE_PICKER_ORIGIN]}}},
+)
+def reference_picker() -> str:
+    return r"""<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kling Reference Uploader</title>
+<style>
+  :root {color-scheme:light dark}
+  body {margin:0;padding:14px;font:16px system-ui,sans-serif}
+  label {display:block;margin-top:12px;font-weight:600}
+  input,select,button {display:block;margin-top:6px;max-width:100%;min-height:38px;font:inherit}
+  p {margin:8px 0}
+</style>
+<h2>Upload a Kling reference</h2>
+<p>This sends the selected image to Pika. It does not start a render.</p>
+<label for="role">Use as</label>
+<select id="role">
+<option value="start_image_url">Start frame</option>
+<option value="end_image_url">End frame</option>
+<option value="character_reference_url">Character reference</option>
+</select>
+<label for="file">Choose a PNG, JPEG or WebP (up to 20 MiB)</label>
+<input id="file" type="file" accept="image/png,image/jpeg,image/webp">
+<button id="upload" type="button" disabled>Upload to Pika</button>
+<button id="retry" type="button" hidden>Send to chat again</button>
+<p id="status" role="status" aria-live="polite">Connecting to this chat…</p>
+<script>
+"use strict";
+const picker = document.getElementById("file");
+const role = document.getElementById("role");
+const upload = document.getElementById("upload");
+const retry = document.getElementById("retry");
+const status = document.getElementById("status");
+const host = window.parent;
+const pending = new Map();
+const frames = {};
+const labels = {start_image_url:"Start frame",end_image_url:"End frame",character_reference_url:"Character reference"};
+function rpc(method, params) {
+  const id = crypto.randomUUID();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error("Chat did not respond."));
+    }, 10000);
+    pending.set(id, {resolve,reject,timer});
+    host.postMessage({jsonrpc:"2.0",id,method,params},"*");
+  });
+}
+addEventListener("message", event => {
+  if (event.source !== host) return;
+  const m = event.data;
+  if (!m || m.jsonrpc !== "2.0") return;
+  if (m.method === "ui/resource-teardown" && m.id != null) {
+    host.postMessage({jsonrpc:"2.0",id:m.id,result:{}},"*");
+    return;
+  }
+  if (m.method || !pending.has(m.id)) return;
+  const p = pending.get(m.id);
+  pending.delete(m.id);
+  clearTimeout(p.timer);
+  if (m.error) p.reject(new Error("Chat could not accept the update."));
+  else p.resolve(m.result);
+});
+let ready = false;
+let busy = false;
+function resize() {
+  host.postMessage({jsonrpc:"2.0",method:"ui/notifications/size-changed",params:{height:document.documentElement.scrollHeight}},"*");
+}
+async function connect() {
+  if (window === host) {
+    status.textContent = "Open this picker from a chat with the Kling connector.";
+    return;
+  }
+  try {
+    await rpc("ui/initialize",{
+      appCapabilities:{},appInfo:{name:"Kling Reference Uploader",version:"1.0.0"},
+      protocolVersion:"2026-01-26"
+    });
+    host.postMessage({jsonrpc:"2.0",method:"ui/notifications/initialized",params:{}},"*");
+    ready = true;
+    upload.disabled = false;
+    status.textContent = "Choose an image and tap Upload to Pika.";
+    resize();
+  } catch {
+    status.textContent = "This chat did not open the interactive picker.";
+  }
+}
+async function sendFrames() {
+  await rpc("ui/update-model-context", {content:[{type:"text",text:
+    "The user uploaded these Kling reference assets to Pika. The keys are frame roles and the values are URLs for future tool arguments. Do not start any generation based on the upload alone.\n" + JSON.stringify(frames)
+  }]});
+}
+function done() {
+  retry.hidden = true;
+  status.textContent = Object.keys(frames).map(k=>labels[k]).join(", ") + " ready in this chat. No render started.";
+}
+retry.addEventListener("click", async () => {
+  if (busy) return;
+  busy=true; retry.disabled=true; upload.disabled=true;
+  try {await sendFrames(); done();}
+  catch {status.textContent="Uploaded to Pika, but this chat did not accept the image reference.";}
+  finally {busy=false; retry.disabled=false; upload.disabled=!ready; resize();}
+});
+upload.addEventListener("click", async () => {
+  if (!ready || busy) return;
+  const f=picker.files[0];
+  const key=role.value;
+  if (!f) {status.textContent="Choose an image first."; return;}
+  if (!Object.hasOwn(labels,key) || f.size===0 || f.size>20*1024*1024) {
+    status.textContent="Choose a non-empty image up to 20 MiB.";
+    return;
+  }
+  busy=true; upload.disabled=true; retry.disabled=true;
+  status.textContent="Uploading to Pika…";
+  const data=new FormData();
+  data.append("file",f);
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),95000);
+  try {
+    const result=await fetch("https://kling-image-animator.onrender.com/api/upload", {
+      method:"POST",body:data,credentials:"omit",redirect:"error",signal:controller.signal
+    });
+    if (!result.ok) throw new Error("The upload did not complete.");
+    const {image_url:url}=await result.json();
+    if (typeof url!=="string") throw new Error("Missing image URL.");
+    const parsed=new URL(url);
+    if (parsed.protocol!=="https:" || parsed.username || parsed.password) throw new Error("Invalid image URL.");
+    frames[key]=url;
+    picker.value="";
+    try {await sendFrames(); done();}
+    catch {
+      retry.hidden=false;
+      status.textContent="Uploaded to Pika. Tap Send to chat again to retry the handoff without reuploading.";
+    }
+  } catch {
+    status.textContent="The upload could not be confirmed. Check the image and try again.";
+  } finally {clearTimeout(timer);busy=false;upload.disabled=!ready;retry.disabled=false;resize();}
+});
+connect();
+</script>
+</html>"""
+
 app.mount("/", mcp.streamable_http_app())
 
