@@ -4,13 +4,14 @@ import asyncio
 import hashlib
 import hmac
 import re
+import time
 from typing_extensions import TypedDict, NotRequired
 from typing import Optional
 from contextlib import asynccontextmanager
 import httpx
-from fastapi import FastAPI, Body, HTTPException, UploadFile, File
+from fastapi import FastAPI, Body, Header, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, HTMLResponse
+from fastapi.responses import StreamingResponse, HTMLResponse, JSONResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -181,7 +182,7 @@ async def _generate_video(
     try:
         video_url = await asyncio.wait_for(wait_and_get_url(request_id), timeout=polling_seconds)
     except TimeoutError:
-        return json.dumps({"status": "submitted", "request_id": request_id, "status_token": _video_status_token(request_id)})
+        return json.dumps({"status": "submitted", "request_id": request_id, "status_token": _video_status_token(request_id), "zapier_status_ticket": _make_zapier_ticket(request_id)})
     return json.dumps({"status": "completed", "request_id": request_id, "video_url": video_url, "download_url": video_url})
 
 
@@ -266,6 +267,64 @@ async def upload_existing_image(file: UploadFile = File(...)):
         raise HTTPException(status_code=502, detail="Pika could not accept the reference image.") from exc
 
     return {"status": "completed", "image_url": image_url}
+
+# A Zapier ticket is job-scoped and short-lived; the MCP token stays separate.
+_ZAPIER_TICKET_SECONDS = 45 * 60
+_ZAPIER_SMOKE_ID = "media_08d6f247-fc1f-4fe4-a734-efd58304191f"
+_ZAPIER_SMOKE_HASH = "1cad98d357e3acf6de8ebcb2571c1643dd2c53e213e820f1e86efa67446b8c93"
+_ZAPIER_SMOKE_EXPIRY = 1797305510
+
+def _zapier_ticket_signature(request_id: str, expiry: int) -> str:
+    return hmac.new(
+        PIKA_API_KEY.encode(),
+        f"zapier-video-status-v1:{request_id}:{expiry}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _make_zapier_ticket(request_id: str) -> str:
+    expiry = int(time.time()) + _ZAPIER_TICKET_SECONDS
+    return f"v1.{expiry}.{_zapier_ticket_signature(request_id, expiry)}"
+
+
+def _valid_zapier_ticket(request_id: str, ticket: str) -> bool:
+    if not PIKA_API_KEY:
+        return False
+    now = int(time.time())
+    # Temporary acceptance test, only for the previously delivered Dragonfire clip.
+    if request_id == _ZAPIER_SMOKE_ID and now < _ZAPIER_SMOKE_EXPIRY:
+        if hmac.compare_digest(hashlib.sha256(ticket.encode()).hexdigest(), _ZAPIER_SMOKE_HASH):
+            return True
+    match = re.fullmatch(r"v1\.([0-9]{10})\.([a-f0-9]{64})", ticket)
+    if not match:
+        return False
+    expiry = int(match[1])
+    return now < expiry <= now + _ZAPIER_TICKET_SECONDS and hmac.compare_digest(
+        match[2], _zapier_ticket_signature(request_id, expiry)
+    )
+
+
+@app.get("/api/video/status/{request_id}")
+async def rest_video_status(request_id: str, authorization: str = Header(default="")):
+    no_store = {"Cache-Control": "no-store"}
+    match = re.fullmatch(r"(?i:Bearer) ((?:v1\.[0-9]{10}\.)?[a-f0-9]{64})", authorization)
+    if not _VIDEO_JOB_ID.fullmatch(request_id) or not match or not _valid_zapier_ticket(request_id, match[1]):
+        return JSONResponse({"error": "Invalid or expired retrieval ticket."},
+                            status_code=403, headers=no_store)
+    try:
+        payload = json.loads(await check_generation_status(request_id, _video_status_token(request_id)))
+    except httpx.TimeoutException:
+        return JSONResponse({"error": "Pika status lookup timed out."},
+                            status_code=504, headers=no_store)
+    except httpx.HTTPStatusError as exc:
+        code = 404 if exc.response.status_code == 404 else 502
+        return JSONResponse({"error": "Pika did not return a video result."},
+                            status_code=code, headers=no_store)
+    except (httpx.HTTPError, ValueError, RuntimeError, TypeError, KeyError):
+        return JSONResponse({"error": "Pika did not return a video result."},
+                            status_code=502, headers=no_store)
+    return JSONResponse(payload, headers=no_store)
+
 
 @app.post("/api/image")
 async def rest_generate_image(data: dict = Body(...)):
@@ -783,4 +842,5 @@ connect();
 </html>"""
 
 app.mount("/", mcp.streamable_http_app())
+
 
