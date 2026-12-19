@@ -1,28 +1,80 @@
 import os
 import json
 import asyncio
-import hashlib
-import hmac
-import re
-import time
-from typing_extensions import TypedDict, NotRequired
+import secrets
+from urllib.parse import urlparse
 from typing import Optional
+from typing_extensions import TypedDict, NotRequired
 from contextlib import asynccontextmanager
+
 import httpx
-from fastapi import FastAPI, Body, Header, HTTPException, UploadFile, File
+from fastapi import FastAPI, Body, UploadFile, File, Header, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, HTMLResponse, JSONResponse
+from fastapi.responses import StreamingResponse, HTMLResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
+# ---------- Settings (read from environment variables) ----------
 PIKA_BASE = "https://api.dev.pika.art"
 PIKA_API_KEY = os.environ.get("PIKA_API_KEY")
+STUDIO_PASSWORD = os.environ.get("STUDIO_PASSWORD")
+MCP_SECRET_PATH = os.environ.get("MCP_SECRET_PATH", "").strip("/")
+DOWNLOAD_HOSTS = {
+    h.strip().lower()
+    for h in os.environ.get("DOWNLOAD_HOSTS", "").split(",")
+    if h.strip()
+}
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+REFERENCE_MODEL = os.environ.get(
+    "PIKA_REFERENCE_MODEL",
+    "bytedance/seedream-5.0-flash/image-to-image",
+)
+
+for _name, _val in [
+    ("PIKA_API_KEY", PIKA_API_KEY),
+    ("STUDIO_PASSWORD", STUDIO_PASSWORD),
+]:
+    if not _val:
+        raise RuntimeError(f"Environment variable {_name} is not set.")
 
 mcp = FastMCP(
     "Kling Image Animator",
     stateless_http=True,
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
 )
+
+
+class OpenAIFile(TypedDict):
+    download_url: str
+    file_id: str
+    mime_type: NotRequired[str]
+    file_name: NotRequired[str]
+
+
+# ---------- Helpers ----------
+def validate_https_url(url: str):
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("A valid HTTPS image URL is required.")
+    if parsed.username or parsed.password:
+        raise ValueError("Embedded credentials are not allowed.")
+
+
+def detect_image_type(content: bytes) -> str:
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+        return "image/webp"
+    raise ValueError("Unsupported image. Use PNG, JPEG or WebP.")
+
+
+def require_password(x_studio_password: Optional[str] = Header(None)):
+    """Blocks protected REST requests that don't send the correct X-Studio-Password header."""
+    if not x_studio_password or not secrets.compare_digest(x_studio_password, STUDIO_PASSWORD):
+        raise HTTPException(status_code=401, detail="Wrong or missing studio password.")
+
 
 async def wait_and_get_url(request_id: str) -> str:
     headers = {"X-API-Key": PIKA_API_KEY}
@@ -40,6 +92,72 @@ async def wait_and_get_url(request_id: str) -> str:
             await asyncio.sleep(3)
     raise TimeoutError("Pika job timed out.")
 
+
+async def upload_reference_bytes(content: bytes) -> str:
+    if not content:
+        raise ValueError("Image is empty.")
+    if len(content) > MAX_IMAGE_BYTES:
+        raise ValueError("Image exceeds 20 MB.")
+
+    content_type = detect_image_type(content)
+    headers = {"X-API-Key": PIKA_API_KEY, "Content-Type": "application/json"}
+
+    async with httpx.AsyncClient(timeout=90, follow_redirects=False) as client:
+        response = await client.post(
+            f"{PIKA_BASE}/v1/media/uploads",
+            headers=headers,
+            json={"content_type": content_type, "size_bytes": len(content)},
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        upload_url = data["upload_url"]
+        image_url = data.get("url") or data.get("file_url") or data.get("image_url")
+        if not image_url:
+            raise RuntimeError("Pika did not return an image URL.")
+
+        upload_headers = data.get("headers") or data.get("upload_headers") or {}
+        upload_headers.setdefault("Content-Type", content_type)
+
+        result = await client.put(upload_url, content=content, headers=upload_headers)
+        result.raise_for_status()
+        return image_url
+
+
+async def fetch_chatgpt_image(reference_image: OpenAIFile) -> bytes:
+    url = reference_image["download_url"]
+    validate_https_url(url)
+
+    allowed_hosts = {
+        "files.oaiusercontent.com",
+        "cdn.openai.com",
+        "oaisdmntpreastus2.blob.core.windows.net",
+    }
+    allowed_hosts.update(
+        host.strip().lower()
+        for host in os.environ.get("OPENAI_FILE_HOSTS", "").split(",")
+        if host.strip()
+    )
+
+    host = (urlparse(url).hostname or "").lower()
+    if host not in allowed_hosts:
+        raise ValueError(f"File download host is not authorized: {host}")
+
+    content = bytearray()
+    async with httpx.AsyncClient(timeout=90, follow_redirects=False) as client:
+        async with client.stream("GET", url) as response:
+            response.raise_for_status()
+            async for chunk in response.aiter_bytes():
+                content.extend(chunk)
+                if len(content) > MAX_IMAGE_BYTES:
+                    raise ValueError("Reference image exceeds 20 MB.")
+
+    result = bytes(content)
+    detect_image_type(result)
+    return result
+
+
+# ---------- MCP Tools ----------
 @mcp.tool()
 async def generate_image(
     prompt: str,
@@ -48,7 +166,7 @@ async def generate_image(
     frame_type: str = "start",
     previous_frame_url: Optional[str] = None,
 ) -> str:
-    """Generate a start or end frame image using low-cost Seedream models (~$0.018-$0.03) with optional character references and automatic polling."""
+    """Generate a start or end frame image using Seedream models with optional character/photo references."""
     headers = {"X-API-Key": PIKA_API_KEY, "Content-Type": "application/json"}
 
     if reference_image_urls:
@@ -92,19 +210,19 @@ async def generate_image(
                 headers=headers,
                 json=payload,
             )
-            if r.status_code != 200:
-                raise RuntimeError(f"HTTP {r.status_code}: {r.text}")
-            request_id = r.json().get("id")
-            if not request_id:
-                raise RuntimeError("Pika did not return a job ID.")
-            url = await wait_and_get_url(request_id)
-            return json.dumps({
-                "status": "completed",
-                "image_url": url,
-                "frame_type": frame_type,
-                "aspect_ratio": aspect_ratio,
-                "model": REFERENCE_MODEL,
-            })
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text}")
+        request_id = r.json().get("id")
+        if not request_id:
+            raise RuntimeError("Pika did not return a job ID.")
+        url = await wait_and_get_url(request_id)
+        return json.dumps({
+            "status": "completed",
+            "image_url": url,
+            "frame_type": frame_type,
+            "aspect_ratio": aspect_ratio,
+            "model": REFERENCE_MODEL,
+        })
 
     candidates = [
         ("bytedance/seedream-5.0-lite/text-to-image", {"prompt": prompt.strip(), "aspect_ratio": aspect_ratio}),
@@ -119,8 +237,9 @@ async def generate_image(
                 if data.get("id"):
                     url = await wait_and_get_url(data["id"])
                     return json.dumps({"status": "completed", "image_url": url})
-            errors.append(f"{path} -> {r.status_code} (loc={r.headers.get('location')}): {r.text[:120]}")
+            errors.append(f"{path} -> {r.status_code}: {r.text[:120]}")
     raise RuntimeError(" | ".join(errors))
+
 
 @mcp.tool()
 async def generate_video(
@@ -133,7 +252,9 @@ async def generate_video(
     model: str = "kling",
 ) -> str:
     """Animate 1 or 2 frame URLs into a 5s or 10s Kling or Pika video."""
-    return await _generate_video(prompt, start_image_url, end_image_url, duration, resolution, audio, model, return_receipt=True)
+    return await _generate_video(
+        prompt, start_image_url, end_image_url, duration, resolution, audio, model, polling_seconds=18.0
+    )
 
 
 async def _generate_video(
@@ -145,7 +266,7 @@ async def _generate_video(
     audio: str = "off",
     model: str = "kling",
     *,
-    return_receipt: bool = False,
+    polling_seconds: Optional[float] = None,
 ) -> str:
     dur = 10 if duration == 10 else 5
     res = "1080p" if resolution == "1080p" else "720p"
@@ -159,6 +280,7 @@ async def _generate_video(
                 "duration": dur,
                 "resolution": res,
             }
+            r = await client.post(ep, headers=headers, json=body)
         else:
             ep = f"{PIKA_BASE}/v1/media/kling/kling-3.0/image-to-video"
             body = {
@@ -169,179 +291,130 @@ async def _generate_video(
                 "audio": "on" if audio == "on" else "off",
             }
             if end_image_url:
+                # Strict two-frame behavior: never silently drop end frame.
                 body["last_frame_url"] = end_image_url
-            # Never silently submit a start-only render for a two-frame request.
-        try:
             r = await client.post(ep, headers=headers, json=body)
-        except httpx.TimeoutException as exc:
-            raise RuntimeError("Pika submission unconfirmed; check Pika API History before retrying.") from exc
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}: {r.text}")
         request_id = r.json()["id"]
-    if return_receipt:
-        # Return the provider receipt before polling so ChatGPT can hand it to Zapier.
-        if not isinstance(request_id, str) or not _VIDEO_JOB_ID.fullmatch(request_id):
-            raise RuntimeError("Pika did not return a usable job ID; check History before retrying.")
+        if polling_seconds is None:
+            video_url = await wait_and_get_url(request_id)
+            return json.dumps({
+                "status": "completed",
+                "request_id": request_id,
+                "video_url": video_url,
+                "download_url": video_url,
+            })
+        try:
+            video_url = await asyncio.wait_for(wait_and_get_url(request_id), timeout=polling_seconds)
+        except TimeoutError:
+            return json.dumps({"status": "submitted", "request_id": request_id})
         return json.dumps({
-            "status": "submitted",
+            "status": "completed",
             "request_id": request_id,
-            "status_token": _video_status_token(request_id),
-            "zapier_status_ticket": _make_zapier_ticket(request_id),
+            "video_url": video_url,
+            "download_url": video_url,
         })
-    video_url = await wait_and_get_url(request_id)
-    return json.dumps({"status": "completed", "video_url": video_url, "download_url": video_url})
-
-
-# Only the two explicitly approved pre-token Lily jobs can be checked by ID alone.
-# Store hashes, not the job IDs or any credentials, in the repository.
-_LEGACY_VIDEO_STATUS_HASHES = {
-    "82c45cc78c4416681a8061126780e9b51726c9252f6f1de075f5cca29f656dd7",
-    "d4add400480dfb73930d6c810c705f4cf9c6b4fda0a93d749072e82ea540a9c7",
-}
-_VIDEO_JOB_ID = re.compile(r"media_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-
-
-def _video_status_token(request_id: str) -> str:
-    if not PIKA_API_KEY:
-        raise RuntimeError("Pika connection is not configured.")
-    return hmac.new(
-        PIKA_API_KEY.encode(),
-        ("kling-video-status-v1:" + request_id).encode(),
-        hashlib.sha256,
-    ).hexdigest()
 
 
 @mcp.tool()
-async def check_generation_status(request_id: str, status_token: Optional[str] = None) -> str:
-    """Read an existing video job. Use the request_id and status_token from Animate; this never starts a render."""
-    if not _VIDEO_JOB_ID.fullmatch(request_id):
-        raise ValueError("Invalid video job ID.")
-    legacy = hashlib.sha256(request_id.encode()).hexdigest() in _LEGACY_VIDEO_STATUS_HASHES
-    token_matches = (
-        status_token is not None
-        and re.fullmatch(r"[0-9a-f]{64}", status_token) is not None
-        and hmac.compare_digest(status_token, _video_status_token(request_id))
-    )
-    if not (legacy or token_matches):
-        raise ValueError("Use the status token returned with this job ID.")
-
+async def check_generation_status(request_id: str) -> str:
+    """Check the current status or retrieve the final URL of a Pika/Kling generation job by ID."""
     headers = {"X-API-Key": PIKA_API_KEY}
-    endpoint = f"{PIKA_BASE}/v1/media/jobs/{request_id}"
-    async with httpx.AsyncClient(timeout=12, follow_redirects=False) as client:
-        response = await client.get(endpoint, headers=headers)
-        response.raise_for_status()
-        status = response.json().get("status")
-        if status not in {"queued", "running", "completed", "failed", "cancelled", "canceled"}:
-            raise RuntimeError("Pika returned an unrecognized job status.")
-        result = {"status": status, "request_id": request_id}
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+        r = await client.get(f"{PIKA_BASE}/v1/media/jobs/{request_id}", headers=headers)
+        r.raise_for_status()
+        job = r.json()
+        status = job.get("status")
         if status == "completed":
-            response = await client.get(f"{endpoint}/content", headers=headers)
-            response.raise_for_status()
-            url = response.json().get("url")
-            if not isinstance(url, str) or not url.startswith("https://"):
-                raise RuntimeError("Pika did not return a video download URL.")
-            result.update(video_url=url, download_url=url)
-    return json.dumps(result)
+            cr = await client.get(f"{PIKA_BASE}/v1/media/jobs/{request_id}/content", headers=headers)
+            cr.raise_for_status()
+            return json.dumps({"status": "completed", "url": cr.json().get("url")})
+        return json.dumps({"status": status, "error": job.get("error")})
 
 
+@mcp.tool(meta={"openai/fileParams": ["reference_image"]})
+async def import_character_reference(
+    character_name: str,
+    reference_image: OpenAIFile,
+) -> str:
+    """Import a character reference image uploaded in ChatGPT to Pika and return its usable URL."""
+    content = await fetch_chatgpt_image(reference_image)
+    image_url = await upload_reference_bytes(content)
+    return json.dumps({
+        "status": "completed",
+        "character_name": character_name,
+        "reference_image_url": image_url,
+        "file_id": reference_image["file_id"],
+        "bytes_transferred": len(content),
+    })
+
+
+# ---------- FastAPI Web App ----------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with mcp.session_manager.run():
         yield
 
+
 app = FastAPI(title="Kling Image Animator", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-@app.post("/api/upload")
+
+@app.get("/api/reference-health")
+async def reference_health():
+    """Unauthenticated health probe (returns status metadata only, never secrets)."""
+    return {
+        "status": "ready",
+        "api_key_configured": bool(PIKA_API_KEY),
+        "auth_required": True,
+        "reference_model": REFERENCE_MODEL,
+        "file_ingestion": True,
+        "max_image_mb": 20,
+        "tools": [
+            "import_character_reference",
+            "generate_image",
+            "generate_video",
+            "check_generation_status",
+        ],
+    }
+
+
+@app.post("/api/upload", dependencies=[Depends(require_password)])
 async def upload_existing_image(file: UploadFile = File(...)):
-    """Transfer an uploaded PNG, JPEG or WebP through the shared Pika uploader."""
-    try:
-        content = await file.read(MAX_IMAGE_BYTES + 1)
-    finally:
-        await file.close()
-
-    if len(content) > MAX_IMAGE_BYTES:
-        raise HTTPException(status_code=413, detail="Image exceeds 20 MiB.")
-    if not content:
-        raise HTTPException(status_code=400, detail="Image is empty.")
-
-    try:
-        image_url = await upload_reference_bytes(content)
-    except ValueError as exc:
-        raise HTTPException(status_code=415, detail="Use a PNG, JPEG or WebP image.") from exc
-    except (httpx.HTTPError, RuntimeError, KeyError, TypeError) as exc:
-        raise HTTPException(status_code=502, detail="Pika could not accept the reference image.") from exc
-
+    """2-step Pika presigned upload for saved photos/character references."""
+    content = await file.read()
+    image_url = await upload_reference_bytes(content)
     return {"status": "completed", "image_url": image_url}
 
-# A Zapier ticket is job-scoped and short-lived; the MCP token stays separate.
-_ZAPIER_TICKET_SECONDS = 45 * 60
-_ZAPIER_SMOKE_ID = "media_08d6f247-fc1f-4fe4-a734-efd58304191f"
-_ZAPIER_SMOKE_HASH = "1cad98d357e3acf6de8ebcb2571c1643dd2c53e213e820f1e86efa67446b8c93"
-_ZAPIER_SMOKE_EXPIRY = 1797305510
 
-def _zapier_ticket_signature(request_id: str, expiry: int) -> str:
-    return hmac.new(
-        PIKA_API_KEY.encode(),
-        f"zapier-video-status-v1:{request_id}:{expiry}".encode(),
-        hashlib.sha256,
-    ).hexdigest()
-
-
-def _make_zapier_ticket(request_id: str) -> str:
-    expiry = int(time.time()) + _ZAPIER_TICKET_SECONDS
-    return f"v1.{expiry}.{_zapier_ticket_signature(request_id, expiry)}"
-
-
-def _valid_zapier_ticket(request_id: str, ticket: str) -> bool:
-    if not PIKA_API_KEY:
-        return False
-    now = int(time.time())
-    # Temporary acceptance test, only for the previously delivered Dragonfire clip.
-    if request_id == _ZAPIER_SMOKE_ID and now < _ZAPIER_SMOKE_EXPIRY:
-        if hmac.compare_digest(hashlib.sha256(ticket.encode()).hexdigest(), _ZAPIER_SMOKE_HASH):
-            return True
-    match = re.fullmatch(r"v1\.([0-9]{10})\.([a-f0-9]{64})", ticket)
-    if not match:
-        return False
-    expiry = int(match[1])
-    return now < expiry <= now + _ZAPIER_TICKET_SECONDS and hmac.compare_digest(
-        match[2], _zapier_ticket_signature(request_id, expiry)
-    )
-
-
-@app.get("/api/video/status/{request_id}")
-async def rest_video_status(request_id: str, authorization: str = Header(default="")):
-    no_store = {"Cache-Control": "no-store"}
-    match = re.fullmatch(r"(?i:Bearer) ((?:v1\.[0-9]{10}\.)?[a-f0-9]{64})", authorization)
-    if not _VIDEO_JOB_ID.fullmatch(request_id) or not match or not _valid_zapier_ticket(request_id, match[1]):
-        return JSONResponse({"error": "Invalid or expired retrieval ticket."},
-                            status_code=403, headers=no_store)
-    try:
-        payload = json.loads(await check_generation_status(request_id, _video_status_token(request_id)))
-    except httpx.TimeoutException:
-        return JSONResponse({"error": "Pika status lookup timed out."},
-                            status_code=504, headers=no_store)
-    except httpx.HTTPStatusError as exc:
-        code = 404 if exc.response.status_code == 404 else 502
-        return JSONResponse({"error": "Pika did not return a video result."},
-                            status_code=code, headers=no_store)
-    except (httpx.HTTPError, ValueError, RuntimeError, TypeError, KeyError):
-        return JSONResponse({"error": "Pika did not return a video result."},
-                            status_code=502, headers=no_store)
-    return JSONResponse(payload, headers=no_store)
-
-
-@app.post("/api/image")
+@app.post("/api/image", dependencies=[Depends(require_password)])
 async def rest_generate_image(data: dict = Body(...)):
+    """Generate a Seedream frame or restyle an uploaded photo via reference_image_urls."""
+    ref_urls = data.get("reference_image_urls")
+    if isinstance(ref_urls, str):
+        ref_urls = [ref_urls] if ref_urls.strip() else None
+    elif ref_urls is not None:
+        ref_urls = [u for u in ref_urls if isinstance(u, str) and u.strip()] or None
+
     res = await generate_image(
         prompt=data["prompt"],
         aspect_ratio=data.get("aspect_ratio", "16:9"),
+        reference_image_urls=ref_urls,
+        frame_type=data.get("frame_type", "start"),
+        previous_frame_url=data.get("previous_frame_url") or None,
     )
     return json.loads(res)
 
-@app.post("/api/video")
+
+@app.post("/api/video", dependencies=[Depends(require_password)])
 async def rest_generate_video(data: dict = Body(...)):
+    """Animate 1 or 2 frame URLs into a Kling 3.0 or Pikaframes video."""
     res = await _generate_video(
         prompt=data["prompt"],
         start_image_url=data["start_image_url"],
@@ -352,6 +425,29 @@ async def rest_generate_video(data: dict = Body(...)):
         model=data.get("model", "kling"),
     )
     return json.loads(res)
+
+
+@app.get("/download", dependencies=[Depends(require_password)])
+async def download_video(url: str):
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="A valid HTTPS URL is required.")
+    if DOWNLOAD_HOSTS and parsed.hostname.lower() not in DOWNLOAD_HOSTS:
+        raise HTTPException(status_code=400, detail="This download host is not in DOWNLOAD_HOSTS.")
+
+    async def stream():
+        async with httpx.AsyncClient(timeout=120) as client:
+            async with client.stream("GET", url) as r:
+                r.raise_for_status()
+                async for chunk in r.aiter_bytes():
+                    yield chunk
+
+    return StreamingResponse(
+        stream(),
+        media_type="video/mp4",
+        headers={"Content-Disposition": "attachment; filename=video.mp4"},
+    )
+
 
 @app.get("/studio", response_class=HTMLResponse)
 async def studio_ui():
@@ -379,8 +475,10 @@ img, video { width: 100%; border-radius: 6px; margin-top: 10px; }
 <div id="upOut"></div>
 </div>
 <div class="card">
-<h3>Option B: Generate Frame (Seedream 5.0 Lite)</h3>
+<h3>Option B: Generate / Restyle Frame</h3>
 <textarea id="imgPrompt" rows="3" placeholder="Paste Start or End Frame prompt here..."></textarea>
+<input id="refUrl" placeholder="Optional Reference Image URL (for Seedream restyling)">
+<select id="frameType"><option value="start">Start Frame</option><option value="end">End Frame (uses Start URL below)</option></select>
 <select id="aspect"><option value="16:9">16:9</option><option value="9:16">9:16</option><option value="1:1">1:1</option></select>
 <button id="imgBtn" onclick="genImg()">Generate Frame</button>
 <div id="imgOut"></div>
@@ -398,462 +496,14 @@ img, video { width: 100%; border-radius: 6px; margin-top: 10px; }
 <div id="vidOut"></div>
 </div>
 <script>
+let PW = null;
+function pw() {
+  if (!PW) PW = prompt('Enter the studio password:');
+  return PW || '';
+}
+function authHeaders(extra) {
+  return Object.assign({ 'X-Studio-Password': pw() }, extra || {});
+}
 function renderFrameResult(targetId, url) {
-  document.getElementById(targetId).innerHTML = '<p style="word-break:break-all;font-size:12px;color:#9ca3af;">' + url + '</p><img src="' + url + '"><button class="sec" onclick="document.getElementById(\'startUrl\').value=\'' + url + '\'">Set as Start Frame</button><button class="sec" onclick="document.getElementById(\'endUrl\').value=\'' + url + '\'">Set as End Frame</button>';
-}
-async function upImg() {
-  const file = document.getElementById('fileInput').files[0];
-  if (!file) return alert('Pick an image first');
-  const btn = document.getElementById('upBtn'); btn.disabled = true; btn.innerText = 'Uploading...';
-  try {
-    const fd = new FormData(); fd.append('file', file);
-    const r = await fetch('/api/upload', { method: 'POST', body: fd });
-    const d = await r.json();
-    if (!r.ok) throw new Error(JSON.stringify(d));
-    renderFrameResult('upOut', d.image_url);
-  } catch(e) { alert('Upload Error: ' + e); }
-  btn.disabled = false; btn.innerText = 'Upload & Get Public URL';
-}
-async function genImg() {
-  const btn = document.getElementById('imgBtn'); btn.disabled = true; btn.innerText = 'Generating Frame...';
-  try {
-    const r = await fetch('/api/image', { method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ prompt: document.getElementById('imgPrompt').value, aspect_ratio: document.getElementById('aspect').value }) });
-    const d = await r.json();
-    if (!r.ok) throw new Error(JSON.stringify(d));
-    renderFrameResult('imgOut', d.image_url);
-  } catch(e) { alert('Error: ' + e); }
-  btn.disabled = false; btn.innerText = 'Generate Frame';
-}
-async function genVid() {
-  const btn = document.getElementById('vidBtn'); btn.disabled = true; btn.innerText = 'Generating Video (1-3 mins)...';
-  try {
-    const r = await fetch('/api/video', { method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        start_image_url: document.getElementById('startUrl').value,
-        end_image_url: document.getElementById('endUrl').value,
-        prompt: document.getElementById('vidPrompt').value,
-        model: document.getElementById('model').value,
-        duration: document.getElementById('dur').value,
-        resolution: document.getElementById('res').value,
-        audio: document.getElementById('audio').value
-      }) });
-    const d = await r.json();
-    if (!r.ok) throw new Error(JSON.stringify(d));
-    document.getElementById('vidOut').innerHTML = '<video controls src="' + d.video_url + '"></video><a href="/download?url=' + encodeURIComponent(d.video_url) + '"><button>Download MP4</button></a>';
-  } catch(e) { alert('Error: ' + e); }
-  btn.disabled = false; btn.innerText = 'Generate Video';
-}
-</script>
-</body>
-</html>"""
-
-@app.get("/download")
-async def download_video(url: str):
-    async def stream():
-        async with httpx.AsyncClient(timeout=120) as client:
-            async with client.stream("GET", url) as r:
-                async for chunk in r.aiter_bytes():
-                    yield chunk
-    return StreamingResponse(stream(), media_type="video/mp4", headers={"Content-Disposition": "attachment; filename=video.mp4"})
-# ============================================================
-# CJ WEST PRODUCTIONS — CHARACTER REFERENCE INTEGRATION
-# Insert immediately BEFORE:
-# app.mount("/", mcp.streamable_http_app())
-# ============================================================
-
-from typing import TypedDict, NotRequired
-from urllib.parse import urlparse
-
-MAX_IMAGE_BYTES = 20 * 1024 * 1024
-
-REFERENCE_MODEL = os.environ.get(
-    "PIKA_REFERENCE_MODEL",
-    "bytedance/seedream-5.0-flash/image-to-image"
-)
-
-
-class OpenAIFile(TypedDict):
-    download_url: str
-    file_id: str
-    mime_type: NotRequired[str]
-    file_name: NotRequired[str]
-
-
-def validate_https_url(url: str):
-    parsed = urlparse(url)
-
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise ValueError("A valid HTTPS image URL is required.")
-
-    if parsed.username or parsed.password:
-        raise ValueError("Embedded credentials are not allowed.")
-
-
-def detect_image_type(content: bytes) -> str:
-    if content.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-
-    if content.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-
-    if (
-        content.startswith(b"RIFF")
-        and content[8:12] == b"WEBP"
-    ):
-        return "image/webp"
-
-    raise ValueError(
-        "Unsupported image. Use PNG, JPEG or WebP."
-    )
-
-
-async def upload_reference_bytes(
-    content: bytes
-) -> str:
-
-    if not content:
-        raise ValueError("Image is empty.")
-
-    if len(content) > MAX_IMAGE_BYTES:
-        raise ValueError("Image exceeds 20 MB.")
-
-    content_type = detect_image_type(content)
-
-    headers = {
-        "X-API-Key": PIKA_API_KEY,
-        "Content-Type": "application/json",
-    }
-
-    async with httpx.AsyncClient(
-        timeout=90,
-        follow_redirects=False
-    ) as client:
-
-        response = await client.post(
-            f"{PIKA_BASE}/v1/media/uploads",
-            headers=headers,
-            json={
-                "content_type": content_type,
-                "size_bytes": len(content),
-            },
-        )
-
-        response.raise_for_status()
-        data = response.json()
-
-        upload_url = data["upload_url"]
-
-        image_url = (
-            data.get("url")
-            or data.get("file_url")
-            or data.get("image_url")
-        )
-
-        if not image_url:
-            raise RuntimeError(
-                "Pika did not return an image URL."
-            )
-
-        upload_headers = (
-            data.get("headers")
-            or data.get("upload_headers")
-            or {}
-        )
-
-        upload_headers.setdefault(
-            "Content-Type",
-            content_type
-        )
-
-        result = await client.put(
-            upload_url,
-            content=content,
-            headers=upload_headers,
-        )
-
-        result.raise_for_status()
-
-        return image_url
-
-
-async def fetch_chatgpt_image(
-    reference_image: OpenAIFile
-) -> bytes:
-
-    url = reference_image["download_url"]
-    validate_https_url(url)
-
-    # Restrict downloads to trusted file-hosting domains.
-    # Configure additional exact hosts in Render if needed.
-    allowed_hosts = {
-        "files.oaiusercontent.com",
-        "cdn.openai.com",
-        "oaisdmntpreastus2.blob.core.windows.net",
-        "oaisdmntpreastus3.blob.core.windows.net",
-    }
-    allowed_hosts.update(
-        host.strip().lower()
-        for host in os.environ.get(
-            "OPENAI_FILE_HOSTS", ""
-        ).split(",")
-        if host.strip()
-    )
-
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if parsed.port not in (None, 443):
-        raise ValueError("ChatGPT attachment URLs must use the standard HTTPS port.")
-    # ChatGPT's managed attachment storage uses region-specific hosts in
-    # OpenAI's documented oaiusercontent.com domain. Match only this one family.
-    managed_host = re.fullmatch(r"sdmntpre[a-z0-9]{1,40}\.oaiusercontent\.com", host)
-    if host not in allowed_hosts and not managed_host:
-        raise ValueError(
-            f"File download host is not authorized: {host}"
-        )
-
-    content = bytearray()
-
-    async with httpx.AsyncClient(
-        timeout=90,
-        follow_redirects=False
-    ) as client:
-
-        async with client.stream("GET", url) as response:
-
-            response.raise_for_status()
-
-            async for chunk in response.aiter_bytes():
-
-                content.extend(chunk)
-
-                if len(content) > MAX_IMAGE_BYTES:
-                    raise ValueError(
-                        "Reference image exceeds 20 MB."
-                    )
-
-    result = bytes(content)
-    detect_image_type(result)
-
-    return result
-
-
-@mcp.tool(
-    meta={
-        "openai/fileParams": ["reference_image"]
-    }
-)
-async def import_character_reference(
-    character_name: str,
-    reference_image: OpenAIFile,
-) -> str:
-    """
-    Import the actual character reference image uploaded
-    or selected by the user inside ChatGPT.
-
-    Transfer the image to Pika and return its usable URL.
-
-    This operation does not generate an image or video.
-    Never invent a download URL.
-    """
-
-    content = await fetch_chatgpt_image(
-        reference_image
-    )
-
-    image_url = await upload_reference_bytes(
-        content
-    )
-
-    return json.dumps({
-        "status": "completed",
-        "character_name": character_name,
-        "reference_image_url": image_url,
-        "file_id": reference_image["file_id"],
-        "bytes_transferred": len(content),
-    })
-@app.get("/api/reference-health")
-async def reference_health():
-
-        return {
-        "status": "ready",
-        "api_key_configured": bool(PIKA_API_KEY),
-        "reference_model": REFERENCE_MODEL,
-        "file_ingestion": True,
-        "max_image_mb": 20,
-        "tools": [
-            "import_character_reference",
-            "generate_image",
-            "generate_video",
-        ],
-    }
-
-        
-# ============================================================
-# END CHARACTER REFERENCE INTEGRATION
-# Keep your original app.mount(...) below this block.
-# ============================================================
-
-# Optional MCP App. Opening the picker does not upload or generate anything.
-REFERENCE_PICKER_ORIGIN = "https://kling-image-animator.onrender.com"
-REFERENCE_PICKER_URI = "ui://kling-image-animator/reference-picker.html"
-
-@mcp.tool(meta={"ui": {"resourceUri": REFERENCE_PICKER_URI}})
-async def open_reference_uploader() -> str:
-    """Open a picker to upload a character reference, start frame or end frame.
-    This only opens the interface. The user chooses the image and explicitly
-    uploads it. It never generates an image or video.
-    """
-    return "Choose an image and its frame role in the Reference Uploader. No generation is started."
-
-@mcp.resource(
-    REFERENCE_PICKER_URI,
-    name="Kling Reference Uploader",
-    mime_type="text/html;profile=mcp-app",
-    meta={"ui": {"csp": {"connectDomains": [REFERENCE_PICKER_ORIGIN]}}},
-)
-def reference_picker() -> str:
-    return r"""<!doctype html>
-<html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kling Reference Uploader</title>
-<style>
-  :root {color-scheme:light dark}
-  body {margin:0;padding:14px;font:16px system-ui,sans-serif}
-  label {display:block;margin-top:12px;font-weight:600}
-  input,select,button {display:block;margin-top:6px;max-width:100%;min-height:38px;font:inherit}
-  p {margin:8px 0}
-</style>
-<h2>Upload a Kling reference</h2>
-<p>This sends the selected image to Pika. It does not start a render.</p>
-<label for="role">Use as</label>
-<select id="role">
-<option value="start_image_url">Start frame</option>
-<option value="end_image_url">End frame</option>
-<option value="character_reference_url">Character reference</option>
-</select>
-<label for="file">Choose a PNG, JPEG or WebP (up to 20 MiB)</label>
-<input id="file" type="file" accept="image/png,image/jpeg,image/webp">
-<button id="upload" type="button" disabled>Upload to Pika</button>
-<button id="retry" type="button" hidden>Send to chat again</button>
-<p id="status" role="status" aria-live="polite">Connecting to this chat…</p>
-<script>
-"use strict";
-const picker = document.getElementById("file");
-const role = document.getElementById("role");
-const upload = document.getElementById("upload");
-const retry = document.getElementById("retry");
-const status = document.getElementById("status");
-const host = window.parent;
-const pending = new Map();
-const frames = {};
-const labels = {start_image_url:"Start frame",end_image_url:"End frame",character_reference_url:"Character reference"};
-function rpc(method, params) {
-  const id = crypto.randomUUID();
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error("Chat did not respond."));
-    }, 10000);
-    pending.set(id, {resolve,reject,timer});
-    host.postMessage({jsonrpc:"2.0",id,method,params},"*");
-  });
-}
-addEventListener("message", event => {
-  if (event.source !== host) return;
-  const m = event.data;
-  if (!m || m.jsonrpc !== "2.0") return;
-  if (m.method === "ui/resource-teardown" && m.id != null) {
-    host.postMessage({jsonrpc:"2.0",id:m.id,result:{}},"*");
-    return;
-  }
-  if (m.method || !pending.has(m.id)) return;
-  const p = pending.get(m.id);
-  pending.delete(m.id);
-  clearTimeout(p.timer);
-  if (m.error) p.reject(new Error("Chat could not accept the update."));
-  else p.resolve(m.result);
-});
-let ready = false;
-let busy = false;
-function resize() {
-  host.postMessage({jsonrpc:"2.0",method:"ui/notifications/size-changed",params:{height:document.documentElement.scrollHeight}},"*");
-}
-async function connect() {
-  if (window === host) {
-    status.textContent = "Open this picker from a chat with the Kling connector.";
-    return;
-  }
-  try {
-    await rpc("ui/initialize",{
-      appCapabilities:{},appInfo:{name:"Kling Reference Uploader",version:"1.0.0"},
-      protocolVersion:"2026-01-26"
-    });
-    host.postMessage({jsonrpc:"2.0",method:"ui/notifications/initialized",params:{}},"*");
-    ready = true;
-    upload.disabled = false;
-    status.textContent = "Choose an image and tap Upload to Pika.";
-    resize();
-  } catch {
-    status.textContent = "This chat did not open the interactive picker.";
-  }
-}
-async function sendFrames() {
-  await rpc("ui/update-model-context", {content:[{type:"text",text:
-    "The user uploaded these Kling reference assets to Pika. The keys are frame roles and the values are URLs for future tool arguments. Do not start any generation based on the upload alone.\n" + JSON.stringify(frames)
-  }]});
-}
-function done() {
-  retry.hidden = true;
-  status.textContent = Object.keys(frames).map(k=>labels[k]).join(", ") + " ready in this chat. No render started.";
-}
-retry.addEventListener("click", async () => {
-  if (busy) return;
-  busy=true; retry.disabled=true; upload.disabled=true;
-  try {await sendFrames(); done();}
-  catch {status.textContent="Uploaded to Pika, but this chat did not accept the image reference.";}
-  finally {busy=false; retry.disabled=false; upload.disabled=!ready; resize();}
-});
-upload.addEventListener("click", async () => {
-  if (!ready || busy) return;
-  const f=picker.files[0];
-  const key=role.value;
-  if (!f) {status.textContent="Choose an image first."; return;}
-  if (!Object.hasOwn(labels,key) || f.size===0 || f.size>20*1024*1024) {
-    status.textContent="Choose a non-empty image up to 20 MiB.";
-    return;
-  }
-  busy=true; upload.disabled=true; retry.disabled=true;
-  status.textContent="Uploading to Pika…";
-  const data=new FormData();
-  data.append("file",f);
-  const controller=new AbortController();
-  const timer=setTimeout(()=>controller.abort(),95000);
-  try {
-    const result=await fetch("https://kling-image-animator.onrender.com/api/upload", {
-      method:"POST",body:data,credentials:"omit",redirect:"error",signal:controller.signal
-    });
-    if (!result.ok) throw new Error("The upload did not complete.");
-    const {image_url:url}=await result.json();
-    if (typeof url!=="string") throw new Error("Missing image URL.");
-    const parsed=new URL(url);
-    if (parsed.protocol!=="https:" || parsed.username || parsed.password) throw new Error("Invalid image URL.");
-    frames[key]=url;
-    picker.value="";
-    try {await sendFrames(); done();}
-    catch {
-      retry.hidden=false;
-      status.textContent="Uploaded to Pika. Tap Send to chat again to retry the handoff without reuploading.";
-    }
-  } catch {
-    status.textContent="The upload could not be confirmed. Check the image and try again.";
-  } finally {clearTimeout(timer);busy=false;upload.disabled=!ready;retry.disabled=false;resize();}
-});
-connect();
-</script>
-</html>"""
-
-app.mount("/", mcp.streamable_http_app())
-
-
+  document.getElementById(targetId).innerHTML =
+    '<p style="word-break:break-all;font-size:12px;color:#9ca3af;">' + url
