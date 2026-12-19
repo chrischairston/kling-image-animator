@@ -507,3 +507,87 @@ function authHeaders(extra) {
 function renderFrameResult(targetId, url) {
   document.getElementById(targetId).innerHTML =
     '<p style="word-break:break-all;font-size:12px;color:#9ca3af;">' + url
+    all;font-size:12px;color:#9ca3af;">' + url + '</p>' +
+    '<img src="' + url + '">' +
+    '<button class="sec" onclick="document.getElementById(\\'refUrl\\').value=\\'' + url + '\\'">Use as Reference</button>' +
+    '<button class="sec" onclick="document.getElementById(\\'startUrl\\').value=\\'' + url + '\\'">Set as Start Frame</button>' +
+    '<button class="sec" onclick="document.getElementById(\\'endUrl\\').value=\\'' + url + '\\'">Set as End Frame</button>';
+}
+async function upImg() {
+  const file = document.getElementById('fileInput').files[0];
+  if (!file) return alert('Pick an image first');
+  const btn = document.getElementById('upBtn'); btn.disabled = true; btn.innerText = 'Uploading...';
+  try {
+    const fd = new FormData(); fd.append('file', file);
+    const r = await fetch('/api/upload', { method: 'POST', headers: authHeaders(), body: fd });
+    const d = await r.json();
+    if (!r.ok) throw new Error(JSON.stringify(d));
+    renderFrameResult('upOut', d.image_url);
+  } catch(e) { alert('Upload Error: ' + e); }
+  btn.disabled = false; btn.innerText = 'Upload & Get Public URL';
+}
+async function genImg() {
+  const btn = document.getElementById('imgBtn'); btn.disabled = true; btn.innerText = 'Generating Frame...';
+  try {
+    const refUrl = document.getElementById('refUrl').value.trim();
+    const frameType = document.getElementById('frameType').value;
+    const startUrl = document.getElementById('startUrl').value.trim();
+    const payload = {
+      prompt: document.getElementById('imgPrompt').value,
+      aspect_ratio: document.getElementById('aspect').value,
+      frame_type: frameType
+    };
+    if (refUrl) payload.reference_image_urls = [refUrl];
+    if (frameType === 'end' && startUrl) payload.previous_frame_url = startUrl;
+    const r = await fetch('/api/image', {
+      method: 'POST',
+      headers: authHeaders({'Content-Type': 'application/json'}),
+      body: JSON.stringify(payload)
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(JSON.stringify(d));
+    renderFrameResult('imgOut', d.image_url);
+  } catch(e) { alert('Error: ' + e); }
+  btn.disabled = false; btn.innerText = 'Generate Frame';
+}
+async function genVid() {
+  const btn = document.getElementById('vidBtn'); btn.disabled = true; btn.innerText = 'Generating Video (1-3 mins)...';
+  try {
+    const r = await fetch('/api/video', {
+      method: 'POST',
+      headers: authHeaders({'Content-Type': 'application/json'}),
+      body: JSON.stringify({
+        start_image_url: document.getElementById('startUrl').value,
+        end_image_url: document.getElementById('endUrl').value,
+        prompt: document.getElementById('vidPrompt').value,
+        model: document.getElementById('model').value,
+        duration: document.getElementById('dur').value,
+        resolution: document.getElementById('res').value,
+        audio: document.getElementById('audio').value
+      })
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(JSON.stringify(d));
+    document.getElementById('vidOut').innerHTML =
+      '<video controls src="' + d.video_url + '"></video>' +
+      '<button onclick="downloadVid(\\'' + d.video_url + '\\')">Download MP4</button>';
+  } catch(e) { alert('Error: ' + e); }
+  btn.disabled = false; btn.innerText = 'Generate Video';
+}
+async function downloadVid(url) {
+  try {
+    const r = await fetch('/download?url=' + encodeURIComponent(url), { headers: authHeaders() });
+    if (!r.ok) throw new Error('Download failed (' + r.status + ')');
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = 'video.mp4'; a.click();
+  } catch(e) { alert(e); }
+}
+</script>
+</body>
+</html>"""
+
+
+# If MCP_SECRET_PATH is set, mount MCP at /<MCP_SECRET_PATH>; otherwise mount at /
+# so existing mcp.json URLs (e.g. https://kling-image-animator.onrender.com/mcp) keep working.
+app.mount(f"/{MCP_SECRET_PATH}" if MCP_SECRET_PATH else "/", mcp.streamable_http_app())
