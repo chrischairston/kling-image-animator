@@ -2,6 +2,10 @@ import os
 import json
 import asyncio
 import secrets
+import hashlib
+import hmac
+import re
+import time
 from urllib.parse import urlparse
 from typing import Optional
 from typing_extensions import TypedDict, NotRequired
@@ -10,7 +14,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, Body, UploadFile, File, Header, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, HTMLResponse
+from fastapi.responses import StreamingResponse, HTMLResponse, JSONResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -132,6 +136,7 @@ async def fetch_chatgpt_image(reference_image: OpenAIFile) -> bytes:
         "files.oaiusercontent.com",
         "cdn.openai.com",
         "oaisdmntpreastus2.blob.core.windows.net",
+        "oaisdmntpreastus3.blob.core.windows.net",
     }
     allowed_hosts.update(
         host.strip().lower()
@@ -139,8 +144,12 @@ async def fetch_chatgpt_image(reference_image: OpenAIFile) -> bytes:
         if host.strip()
     )
 
-    host = (urlparse(url).hostname or "").lower()
-    if host not in allowed_hosts:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.port not in (None, 443):
+        raise ValueError("ChatGPT attachment URLs must use the standard HTTPS port.")
+    managed_host = re.fullmatch(r"sdmntpre[a-z0-9]{1,40}\.oaiusercontent\.com", host)
+    if host not in allowed_hosts and not managed_host:
         raise ValueError(f"File download host is not authorized: {host}")
 
     content = bytearray()
@@ -252,9 +261,7 @@ async def generate_video(
     model: str = "kling",
 ) -> str:
     """Animate 1 or 2 frame URLs into a 5s or 10s Kling or Pika video."""
-    return await _generate_video(
-        prompt, start_image_url, end_image_url, duration, resolution, audio, model, polling_seconds=18.0
-    )
+    return await _generate_video(prompt, start_image_url, end_image_url, duration, resolution, audio, model, return_receipt=True)
 
 
 async def _generate_video(
@@ -266,7 +273,7 @@ async def _generate_video(
     audio: str = "off",
     model: str = "kling",
     *,
-    polling_seconds: Optional[float] = None,
+    return_receipt: bool = False,
 ) -> str:
     dur = 10 if duration == 10 else 5
     res = "1080p" if resolution == "1080p" else "720p"
@@ -280,7 +287,6 @@ async def _generate_video(
                 "duration": dur,
                 "resolution": res,
             }
-            r = await client.post(ep, headers=headers, json=body)
         else:
             ep = f"{PIKA_BASE}/v1/media/kling/kling-3.0/image-to-video"
             body = {
@@ -291,35 +297,49 @@ async def _generate_video(
                 "audio": "on" if audio == "on" else "off",
             }
             if end_image_url:
-                # Strict two-frame behavior: never silently drop end frame.
                 body["last_frame_url"] = end_image_url
+            # Never silently submit a start-only render for a two-frame request.
+        try:
             r = await client.post(ep, headers=headers, json=body)
+        except httpx.TimeoutException as exc:
+            raise RuntimeError("Pika submission unconfirmed; check Pika API History before retrying.") from exc
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}: {r.text}")
         request_id = r.json()["id"]
-        if polling_seconds is None:
-            video_url = await wait_and_get_url(request_id)
-            return json.dumps({
-                "status": "completed",
-                "request_id": request_id,
-                "video_url": video_url,
-                "download_url": video_url,
-            })
-        try:
-            video_url = await asyncio.wait_for(wait_and_get_url(request_id), timeout=polling_seconds)
-        except TimeoutError:
-            return json.dumps({"status": "submitted", "request_id": request_id})
+    if return_receipt:
+        # Return the provider receipt before polling so ChatGPT can hand it to Zapier.
+        if not isinstance(request_id, str) or not _VIDEO_JOB_ID.fullmatch(request_id):
+            raise RuntimeError("Pika did not return a usable job ID; check History before retrying.")
         return json.dumps({
-            "status": "completed",
+            "status": "submitted",
             "request_id": request_id,
-            "video_url": video_url,
-            "download_url": video_url,
+            "status_token": _video_status_token(request_id),
+            "zapier_status_ticket": _make_zapier_ticket(request_id),
         })
+    video_url = await wait_and_get_url(request_id)
+    return json.dumps({"status": "completed", "request_id": request_id, "video_url": video_url, "download_url": video_url})
+
+
+_VIDEO_JOB_ID = re.compile(r"media_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _video_status_token(request_id: str) -> str:
+    if not PIKA_API_KEY:
+        raise RuntimeError("Pika connection is not configured.")
+    return hmac.new(
+        PIKA_API_KEY.encode(),
+        ("kling-video-status-v1:" + request_id).encode(),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 @mcp.tool()
-async def check_generation_status(request_id: str) -> str:
-    """Check the current status or retrieve the final URL of a Pika/Kling generation job by ID."""
+async def check_generation_status(request_id: str, status_token: Optional[str] = None) -> str:
+    """Check an existing video job. A status token can be supplied from the generation receipt."""
+    if not _VIDEO_JOB_ID.fullmatch(request_id):
+        raise ValueError("Invalid video job ID.")
+    if status_token is not None and (not re.fullmatch(r"[0-9a-f]{64}", status_token) or not hmac.compare_digest(status_token, _video_status_token(request_id))):
+        raise ValueError("Use the status token returned with this job ID.")
     headers = {"X-API-Key": PIKA_API_KEY}
     async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
         r = await client.get(f"{PIKA_BASE}/v1/media/jobs/{request_id}", headers=headers)
@@ -364,6 +384,76 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+async def _zapier_job_status(request_id: str) -> str:
+    headers = {"X-API-Key": PIKA_API_KEY}
+    endpoint = f"{PIKA_BASE}/v1/media/jobs/{request_id}"
+    async with httpx.AsyncClient(timeout=12, follow_redirects=False) as client:
+        response = await client.get(endpoint, headers=headers)
+        response.raise_for_status()
+        status = response.json().get("status")
+        if status not in {"queued", "running", "completed", "failed", "cancelled", "canceled"}:
+            raise RuntimeError("Pika returned an unrecognized job status.")
+        result = {"status": status, "request_id": request_id}
+        if status == "completed":
+            response = await client.get(f"{endpoint}/content", headers=headers)
+            response.raise_for_status()
+            url = response.json().get("url")
+            if not isinstance(url, str) or not url.startswith("https://"):
+                raise RuntimeError("Pika did not return a video download URL.")
+            result.update(video_url=url, download_url=url)
+    return json.dumps(result)
+
+
+_ZAPIER_TICKET_SECONDS = 45 * 60
+
+def _zapier_ticket_signature(request_id: str, expiry: int) -> str:
+    return hmac.new(
+        PIKA_API_KEY.encode(),
+        f"zapier-video-status-v1:{request_id}:{expiry}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _make_zapier_ticket(request_id: str) -> str:
+    expiry = int(time.time()) + _ZAPIER_TICKET_SECONDS
+    return f"v1.{expiry}.{_zapier_ticket_signature(request_id, expiry)}"
+
+
+def _valid_zapier_ticket(request_id: str, ticket: str) -> bool:
+    if not PIKA_API_KEY:
+        return False
+    now = int(time.time())
+    match = re.fullmatch(r"v1\.([0-9]{10})\.([a-f0-9]{64})", ticket)
+    if not match:
+        return False
+    expiry = int(match[1])
+    return now < expiry <= now + _ZAPIER_TICKET_SECONDS and hmac.compare_digest(
+        match[2], _zapier_ticket_signature(request_id, expiry)
+    )
+
+
+@app.get("/api/video/status/{request_id}")
+async def rest_video_status(request_id: str, authorization: str = Header(default="")):
+    no_store = {"Cache-Control": "no-store"}
+    match = re.fullmatch(r"(?i:Bearer) (v1\.[0-9]{10}\.[a-f0-9]{64})", authorization)
+    if not _VIDEO_JOB_ID.fullmatch(request_id) or not match or not _valid_zapier_ticket(request_id, match[1]):
+        return JSONResponse({"error": "Invalid or expired retrieval ticket."},
+                            status_code=403, headers=no_store)
+    try:
+        payload = json.loads(await _zapier_job_status(request_id))
+    except httpx.TimeoutException:
+        return JSONResponse({"error": "Pika status lookup timed out."},
+                            status_code=504, headers=no_store)
+    except httpx.HTTPStatusError as exc:
+        code = 404 if exc.response.status_code == 404 else 502
+        return JSONResponse({"error": "Pika did not return a video result."},
+                            status_code=code, headers=no_store)
+    except (httpx.HTTPError, ValueError, RuntimeError, TypeError, KeyError):
+        return JSONResponse({"error": "Pika did not return a video result."},
+                            status_code=502, headers=no_store)
+    return JSONResponse(payload, headers=no_store)
 
 
 @app.get("/api/reference-health")
